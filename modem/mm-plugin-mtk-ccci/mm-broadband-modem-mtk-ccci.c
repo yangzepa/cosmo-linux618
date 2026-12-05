@@ -670,6 +670,12 @@ mm_broadband_modem_mtk_ccci_init (MMBroadbandModemMtkCcci *self)
                                                  * ATA right after RING got it as its reply
                                                  * and MM failed the accept while the
                                                  * network call went up (2026-12-02). */
+                                                /* "+EIAREG: ME ATTACH ..." comes when the
+                                                 * data bearer is set up again after a call;
+                                                 * an ATA sent at that moment got it as its
+                                                 * reply and MM dropped the ringing call
+                                                 * (2026-12-05). */
+                                                "EIAREG|"
                                                 "CIEV):[^\\r\\n]*\\r\\n",
                                                 G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
     self->priv->eif_regex = g_regex_new (MM_MTK_CCCI_EIF_URC_PATTERN,
