@@ -4620,6 +4620,260 @@ Image T1:
   by polkit ("Not authorized to control networking"). Fix: retry only when
   the password is stored system-wide (psk-flags 0).
 
+## 2026-12-01: Firefox prefs and Mesa +astro5 from the Astro
+
+The Astro's Firefox/Mesa fixes (astro-linux618 docs/firefox-perf.md,
+Findings 1-5) brought over; Cosmo on 10.0.20.183, Mozilla Firefox
+161.0~build1, kernel 6.18.58-cosmo-hj4.
+- Firefox prefs (gemini-debian 0dafd14,
+  overlay-cosmo/usr/lib/firefox/defaults/pref/cosmo-webrender.js):
+  `gfx.webrender.draw-calls-for-texture-copy=true` (WebRender treats
+  Panfrost as ARM's "Mali" driver and copies glyph uploads with one blit
+  each) and `widget.wayland.vsync.enabled=false` (Firefox's own vsync
+  thread instead of main-thread Wayland frame callbacks).
+- Mesa 26.1.6-1~bpo13+1+astro5 (was +astro1, held): adds Mesa MR !42613
+  backport (GPU PBO texture uploads, on for arch >= 6, so the G72 too) and
+  upstream 4fd93a00 (no flush-all around blits). Same debs as the Astro;
+  gemini-debian bin/build-mesa-astro.sh now builds this series and both
+  images install it.
+- Test (astro-linux618 tools/browser-bench/ab-config.sh, fresh instance per
+  config, Mesa from /proc/PID/maps and prefs checked; run under
+  kde-inhibit, the session auto-locked mid-run the first time):
+
+  | | +astro1, no prefs | +astro1 + prefs | +astro5 + prefs |
+  |---|---|---|---|
+  | rotating text n=10 | 1.9 fps | 11.2 fps | 11.1 fps |
+  | rotating text n=100 | 0.4 fps | 1.0 fps | 1.1 fps |
+  | MotionMark Images c=1, frames > 25 ms per run | 9, 47 | 4, 0 | 5, 4 |
+  | MotionMark Canvas Lines c=1 | 25.9 fps | 27.7 fps | 50.7 / 49.1 fps |
+  | pattern.html wrong pixels (of 1896480) | 0 | 0 | 0 |
+
+- Installed on the device (user, sudo): mesa-upgrade.sh -> +astro5 held
+  (libegl-mesa0 libgbm1 libgl1-mesa-dri libglx-mesa0 mesa-libgallium),
+  cosmo-webrender.js sha256 597c3c98...becb37.
+- Open: rotating text n=10 stays ~11 fps (84 ms frames; the Astro gets 59)
+  and Canvas Lines c=1 has ~1 in 5 frames over 25 ms; not profiled.
+
+## 2026-12-01 (later): Firefox rotating-text gap on the Cosmo: glyph rasterization
+
+Rotating text n=10 (work.html, Firefox 161, Mesa +astro5, prefs on) runs
+10-18 fps on the Cosmo vs 59 on the Astro. Profiled
+(astro-linux618 tools/browser-bench/glyph-perf.sh: fresh instance, perf of
+the WrGlyphRasterizer thread; at perf_event_paranoid 2 user-space perf of
+own processes works with `--all-user -e cpu-clock:u -g --user-callchains`).
+- Not the GPU: Renderer thread 26 %, PAN_MESA_DEBUG=perf shows only normal
+  "Gallium flush" (578 in 14 s), no blit flushes.
+- Not the power profile: the device was in cosmo-saver (persisted Plasma
+  choice); Balanced (full tables) gives the same 17.6-18.5 fps.
+- The WrGlyphRasterizer thread: 80 % of one big core; 60 % FreeType, 30 %
+  libxul (stripped), 7 % libc.
+- Lever = fontconfig hint style (test Firefox only, FONTCONFIG_FILE with
+  /etc/fonts/fonts.conf + an override; DPR 2, viewport 1080x439):
+
+  | hintstyle / rgba | fps n=10 | glyph-thread samples in 8 s |
+  |---|---|---|
+  | slight / none (Cosmo default) | 17.6 | 12552 |
+  | slight / rgb | 9.9 | 14364 |
+  | full / none | 49.8 | 5429 |
+  | full / rgb (the Astro user's Plasma setting) | 37.8 | 6887 |
+
+  Both devices: Noto Sans Regular, libfreetype6 2.13.3+dfsg-1+deb13u2.
+  WebRender (gfx/wr/wr_glyph_rasterizer/src/platform/unix/font.rs:486,
+  Firefox main) disables hinting for rotated/skewed font transforms, so the
+  hint style mattering means these glyphs are rasterized hinted, untransformed,
+  and re-rasterized as the text moves. Open: why the glyph cache churns.
+- Side bug: after suspend/resume (14:49) CPUs 4-7 come back with
+  scaling_max_freq reset to 2106 MHz while tuned still says cosmo-saver;
+  cosmo-power-profile limits are not reapplied on resume (policy0 keeps
+  them, CPU0 never goes offline).
+- Switching the profile over SSH is refused by polkit (Unauthorized); the
+  first applet switch did not reach tuned-ppd (no D-Bus/polkit trace), the
+  second did.
+
+## 2026-12-01 (later): full hinting default; MotionMark 1.3 Firefox vs Chromium
+
+- Full font hinting installed (gemini-debian 5cf50ad,
+  /etc/fonts/conf.d/11-cosmo-hinting-full.conf + /etc/xdg/kdeglobals;
+  fc-match hintstyle 3). Rotating text with the system config: n=10
+  49.6 fps (was 17.6), n=100 11.3 fps (was ~1).
+- MotionMark 1.3 (cosmo-balanced, battery 46 %, page untouched; Firefox 161
+  with Mesa +astro5 and the prefs checked in the instance; Chromium 156):
+
+  | | Firefox 161 | Chromium 156 |
+  |---|---|---|
+  | **Score** | **209.70** | **212.54** |
+  | Multiply | 139.43 | 352.85 |
+  | Canvas Arcs | 335.31 | 421.09 |
+  | Leaves | 80.19 | 190.28 |
+  | Paths | 2166.08 | 4269.79 |
+  | Canvas Lines | 1150.38 | 5622.12 |
+  | Images | 68.68 | 13.42 |
+  | Design | 33.14 | 35.18 |
+  | Suits | 175.87 | 12.99 |
+
+  Firefox gaps (Multiply, Leaves, Paths, Canvas Lines) match the Astro's
+  (astro-linux618 docs/firefox-perf.md Finding 5), so they are Firefox-side,
+  not Cosmo-specific.
+- Tool note: mm-quiet.sh's GPU watchdog reads panfrost fdinfo engine times,
+  which stay 0 unless .../13040000.gpu/profiling = 1 (root); on the Cosmo it
+  killed a healthy run after 80 s. Firefox was rerun without it (mm-ff.sh).
+
+## 2026-12-02: USB ports after sleep; left-port host brown-out (OT1)
+
+- Right port (hj4): Apple keyboard with hub, host role, three lid-close
+  deep sleeps: back after each wake (xhci "lost power in sleep, re-init",
+  devices reset in place), no "HC died". README known issue removed.
+- Left port (hj4), host by hand: host role first, then plug in -> works
+  and survives three deep sleeps in host role. The "left VBUS stops after
+  the first sleep" known issue is not reproduced as written.
+- Left port failures: (a) keyboard already plugged in, then host role ->
+  board powers off within ~0.5 s (twice; live capture: last poll 0.5 s
+  after the role write, charger still offline, no uevent; the
+  charger-buzz then fires as the board goes down); (b) one device-role
+  deep sleep, host role, then plug in -> powers off; (c) after several
+  sleeps (right-port host in between) host role gave no VBUS at all.
+- Stock (Gemian 4.4 mt6370_pmu_charger.c mt6370_enable_otg, 2151-2280):
+  hidden mode unlocked (0x07..0x0A = 96 69 C3 3C), OTG OC 500 mA,
+  LG_CONTROL 0x33 = 0x7C ("slow low side MOS gate driver slew rate for
+  decline VBUS noise"; 0x73 when leaving), OPA_MODE, 20 ms, read back,
+  CHGHIDDENCTRL6 0x35 = 0x00 (0x0F when leaving). WDT only with en_wdt
+  (commented out in the Cosmo DTS). Nothing OTG-specific in suspend.
+  Ours (mainline regulator) only set OPA_MODE.
+
+### ot1 pre-flash check
+
+- Change vs hj4: mt6370-charger OTG regulator enable/disable follow stock
+  mt6370_enable_otg (0x133 slew, 0x135 workaround, 20 ms + read back,
+  hidden mode locked again after). Nothing else.
+- Release 6.18.58-cosmo-ot1 (own module tree, installed on the rootfs).
+  Built on Dragon; image = hj4's ramdisk + cmdline (repack reproduces
+  hj4-boot.img byte for byte). Image.gz-dtb bb2bc380..., ot1-boot.img
+  SHA256 5910b8902fcade56ba9d0dab633d7d691508645a2cb83b67ca97421f19e77db1
+- Risk flags: MT6370 charger/boost registers, written only when the left
+  port is switched to host by hand; boot does not run the new code.
+  Not keyboard input, reset, watchdog, PMIC keys or panel.
+- Escapes (observed): power-key reset, watchdog; short power press
+  restarts after a brown-out (observed today). Rollback: hj4-boot.img.
+- Pass: (1) keyboard plugged in, then host role -> keyboard works, no
+  power-off; (2) one device-role sleep, host role, plug in -> works.
+
+### ot1 result (2026-12-02): PASS
+
+- Flashed ot1-boot.img (5910b890...), boots 6.18.58-cosmo-ot1, 75 modules.
+- (1) Keyboard plugged in, then host role: hub + keyboard enumerate in
+  ~1 s, board stays on, keyboard types (hj4: power-off twice).
+- (2) Device role, s2idle sleep, host role, plug in: types.
+- (2b) Device role, deep sleep (16:14:37-16:15:57), host role, plug in:
+  types (hj4: power-off).
+- Not retested: host role giving no VBUS at all after several sleeps with
+  right-port host use in between (hj4, first boot of the day).
+- Seen on the way: one lid-close sleep was s2idle with mem_sleep [deep];
+  cause not found.
+
+## 2026-11-30: lower cover button (GPIO11) as a gpio-key
+
+- The lower button next to the fingerprint side key gives no input event
+  on 6.18 (all event devices watched while pressing it). Measured with
+  /sys/kernel/debug/pinctrl/*/pins on an SSD2092 unit: GPIO11 DI 1 -> 0
+  while held. Stock DWS: eint11 "FINGER_KEY", level, active low, 256 ms
+  debounce, GPIO11 input pull-up. It is not on the SoC keypad
+  (kp@10010000): those pins are GPIO or other functions in the stock pin
+  setup.
+- DT: gpio-keys key-cover-lower, GPIO11 active low, KEY_PROG3, pins
+  cover_key_pins (input, pull-up). No config change.
+- Pre-flash check (approved by the owner): DT-only change, the kernel
+  Image taken unchanged out of the boot image already on the unit,
+  power-key and watchdog settings untouched, old and new DTB differ only in
+  the new node, its pins and phandle renumbering. Booted; the key reports
+  KEY_PROG3 on the gpio-keys device. PASS. Not tested on an NT36672 unit.
+- Used by cosmo-codi (gemini-debian) as the right mouse button while the
+  cover display is a touchpad.
+
+## 2026-11-30: SSD2092 unit: first boot with the stock dtbo, locked LK; panel on
+
+Unit: SSD2092 panel (LK "aeon_ssd2092_fhd_dsi_solomon"), LK locked (green),
+stock `dtbo` left alone, Planet multiboot (Android in `boot`, this kernel
+in the `DEBIAN_KDE` slot, root on the `linux` partition). How to build and
+install for such a unit: `docs/ssd2092.md`.
+
+- Boot path: board DTB mt6771-cosmo-communicator-ssd2092-stockdtbo (inert
+  /mtk-lk-sink homes for the 61 labels of the unit's stock dtbo,
+  bin/lk-stock-dtbo.py gen/check) in the DEBIAN_KDE slot. The locked LK
+  boots the unsigned image from that slot. No unlock, no dtbo write.
+- cosmo.scratch=EMPTY_NORMAL_BOOT_4 (initramfs/init, cosmo-boot-ok): boot
+  log and tripwire flag off `cache`, which Android mounts as ext4.
+  EMPTY_NORMAL_BOOT_4 was NOT empty on this unit (2023 4.4 kernel image);
+  backed up, then overwritten.
+- Stage 1 (cosmo.noroot): 6.18.58-cosmo up, 8 CPUs, eMMC, USB telnet,
+  watchdog, LK framebuffer console. PASS.
+- Stage 2 (root on `linux`, cosmo.root=linux): screen went dark after a few
+  lines, board hung, watchdog reset, next boot stayed in rescue (tripwire
+  worked). Log: "Wait DSI IRQ(0x00000002) Timeout", "sending dcs data 28
+  failed: -62".
+- Cause: mtk_dsi_probe() registers the DSI host before it requests the IRQ.
+  With the panel driver already loaded, attach, bind and the first fbdev
+  modeset run inside mipi_dsi_host_register(); the panel's first DCS write
+  waits for CMD_DONE with no handler. Evidence: DSI_INTSTA stayed 0x2
+  through the 2 s wait and the IRQ line appeared in /proc/interrupts only
+  afterwards; loading the panel module last gave "panel on", 186 DSI
+  interrupts, stable for 100 s. Ruled out: LK leaving DSI_MODE_CTRL=1
+  (stopping video mode by hand first changed nothing).
+- Fix: kernel/delta/drivers/gpu/drm/mediatek/mtk_dsi.c, IRQ requested
+  before host registration. Installed on the unit as the one module file
+  (mediatek-drm.ko, md5 405e295a...). Root boot: Debian first-setup screen
+  on the panel (user), no hang in 70 s, sshd up. PASS.
+- Touch (cosmo-ssd2092-ts) and keyboard on the first-setup screen: both
+  work (user). PASS.
+- Korean keycaps: the image has only cosmo(gb) and cosmo(us). A cosmo(kr)
+  variant was added on the unit by hand (Shift+, . = < >, Fn+G H J K L =
+  | \ _ ? ;, Fn+M = /, Fn+7 8 9 0 = { } [ ], Fn+1 2 = ~ `); it belongs in
+  gemini-debian, not here.
+- Open: one rescue run lost USB about 10 s after "panel on"; not
+  reproduced in the next identical run. Why the NT36672 unit does not hit
+  the probe-order race is not checked (module load order is the likely
+  difference). The mtk_dsi.c change is NOT tested on an NT36672 unit.
+  Sleep, rotation and the cover display are not tested on this unit.
+
+## 2026-12-04: PR #3 (SSD2092) + PR #4 (lower cover key) on an NT36672 unit
+
+Test branch `test-pr3-pr4` (main 1d1c80c + PR #4 50261f2 + PR #3
+86a7157, both from yangzepa; session-log conflicts resolved by keeping
+both entries). Review before the build: whole-file deltas (mtk_dsi.c,
+touchscreen Kconfig/Makefile, ASoC files not included here) diffed
+against build/src; only the described lines differ.
+
+Pre-flash check (explicit yes given before flashing):
+- Change: mtk_dsi_probe requests the DSI IRQ before
+  mipi_dsi_host_register (display path); gpio-keys key-cover-lower on
+  GPIO11 (KEY_PROG3, not a wakeup source); new config
+  DRM_PANEL_COSMO_SSD2092=m and TOUCHSCREEN_COSMO_SSD2092=m (not probed:
+  the default DTB names neither); initramfs cosmo.scratch= / cosmo.root=
+  (inactive unless set; default path unchanged).
+- Risk flags: display path (DSI probe order); initramfs tripwire code
+  edited (argument handling only).
+- Escapes: power-key reset (observed 2026-10-25, PMIC keys untouched,
+  build-boot-img check passed); watchdog reset (observed 2026-10-25,
+  untouched); tripwire to rescue (observed try20, default unchanged).
+- No dedicated watchdog-test boot: the new key is a gpio-keys entry, not
+  keyboard input or the PMIC keys.
+
+Build: KLOCAL=-pr34, release 6.18.58-cosmo-pr34, appended DTB
+mt6771-cosmo-communicator (default). Image.gz-dtb 7e249000...,
+pr34-boot.img 3d8aca03f9951dda607d4c5c6889998464a6a2f02d7360660b71ea4237a824bf.
+Modules installed to /usr/lib/modules/6.18.58-cosmo-pr34 (374, depmod).
+
+Result on the NT36672 unit: PASS.
+- Boots 6.18.58-cosmo-pr34; panel-cosmo-nt36672 "panel on" at 3.44 s; no
+  "Wait DSI IRQ" or DCS errors; kernel error/fail line count 15 vs 14 on
+  the previous ot1 boot.
+- Lower cover button: two presses read on event2 as EV_KEY 202
+  (KEY_PROG3) 1/0, 1/0; nothing else.
+- Lid sleep: deep, 14:20:24 -> 14:21:09; "panel off, bias off" and
+  sleep-guard "panel bias off (vpos 0 vneg 0)" before sleep; panel on and
+  picture back after wake.
+- Not tested here: the SSD2092 parts (no such unit), the locked-LK /
+  stock-dtbo path, cosmo.scratch= and cosmo.root=.
+
 ## 2026-11-30: modem (MD1) bring-up, experimental, out of tree
 
 Not part of the kernel delta: out-of-tree module (now modem/cosmo-md1/),

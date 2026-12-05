@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR MIT)
+/*
+ * Planet Computers Cosmo Communicator, units with the Solomon SSD2092 panel.
+ *
+ * Cosmos shipped with one of two main panels; LK probes
+ * "aeon_nt36672_fhd_dsi_vdo_x800_datong" first, then
+ * "aeon_ssd2092_fhd_dsi_solomon", and names the one it found in /chosen
+ * "atag,videolfb". mt6771-cosmo-communicator.dts describes the NT36672 unit;
+ * this file changes only what differs on an SSD2092 unit: the panel and the
+ * touch half of the same TDDI chip. Everything else is shared.
+ *
+ * Read on an SSD2092 unit under Planet Gemian 4.4 (2026-11-30):
+ * /proc/device-tree/chosen/atag,videolfb names "ssd2092"; stock config
+ * CONFIG_CUSTOM_KERNEL_LCM="aeon_nt36672_fhd_dsi_vdo_x600_xinli
+ * aeon_ssd2092_fhd_dsi_solomon".
+ */
+
+#include "mt6771-cosmo-communicator.dts"
+
+/ {
+	model = "Planet Computers Cosmo Communicator (SSD2092 panel)";
+};
+
+/*
+ * Panel: SSD2092 (LK ID 0x01572098), stock timings and sequences in the
+ * driver (drivers/gpu/drm/panel/panel-cosmo-ssd2092.c). Reset (GPIO45),
+ * bias (MT6370 DSV), backlight and rotation are the same as on the NT36672
+ * unit: stock uses one lcm_pmic.c and one LCM_RST for both LCM drivers.
+ */
+&panel {
+	compatible = "planet,cosmo-ssd2092";
+};
+
+&pio {
+	/*
+	 * Touch reset: GPIO156. The stock SSD209XX driver drives it
+	 * (ssd20xx.c solomon_hw_init: P_GPIO_CTP_RST_PIN, pulsed 1/0/1);
+	 * the bootloader leaves it high.
+	 */
+	touch_rst_pins: touch-rst-pins {
+		pins-reset {
+			pinmux = <PINMUX_GPIO156__FUNC_GPIO156>;
+			output-high;
+		};
+	};
+};
+
+/*
+ * Touchscreen: the touch half of the SSD2092 TDDI, at 0x53 on i2c0 (stock
+ * ssd2092_touch.dtsi: solomon_touch@53). INT = GPIO9 / EINT9 as on the
+ * NT36672 unit, but active low (the chip pulls it low when data is
+ * pending). Values as the PennyOS port, which runs on an SSD2092 unit
+ * (planet-community/pennyos, devicetree/pennyos-touch-ssd20xx.dtsi).
+ */
+&i2c0 {
+	/delete-node/ touchscreen@1;
+
+	touchscreen@53 {
+		compatible = "solomon,ssd2092-touch";
+		reg = <0x53>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&touch_int_pins &touch_rst_pins>;
+		interrupts-extended = <&pio 9 IRQ_TYPE_EDGE_FALLING>;
+		irq-gpios = <&pio 9 GPIO_ACTIVE_LOW>;
+		reset-gpios = <&pio 156 GPIO_ACTIVE_LOW>;
+		touchscreen-size-x = <1080>;
+		touchscreen-size-y = <2160>;
+		/*
+		 * PennyOS: raw coordinates are rotated 180 degrees against
+		 * the panel scan (measured there: landscape top-left reads
+		 * x~865 y~175).
+		 */
+		touchscreen-inverted-x;
+		touchscreen-inverted-y;
+	};
+};

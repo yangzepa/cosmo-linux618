@@ -568,7 +568,23 @@
 	gpio-keys {
 		compatible = "gpio-keys";
 		pinctrl-names = "default";
-		pinctrl-0 = <&hall_pins>;
+		pinctrl-0 = <&hall_pins &cover_key_pins>;
+
+		/*
+		 * Lower cover button (below the fingerprint side key): GPIO11 /
+		 * EINT 11, low = pressed. Stock: DWS eint11 "FINGER_KEY" (level,
+		 * active low, 256 ms debounce), GPIO11 input pull-up. Measured
+		 * on an SSD2092 unit 2026-11-30: GPIO11 DI 1 -> 0 while held,
+		 * no input event anywhere. KEY_PROG3: unbound on desktops;
+		 * rootfs cosmo-codi turns it into the right mouse button while
+		 * the cover display is a touchpad. Not a wakeup source.
+		 */
+		key-cover-lower {
+			label = "Cover lower key";
+			gpios = <&pio 11 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_PROG3>;
+			debounce-interval = <20>;
+		};
 
 		switch-lid {
 			label = "Lid";
@@ -861,6 +877,15 @@
 	hall_pins: hall-pins {
 		pins-hall {
 			pinmux = <PINMUX_GPIO8__FUNC_GPIO8>;
+			input-enable;
+			bias-pull-up;
+		};
+	};
+
+	/* Lower cover button: DWS gpio11 (input, pull-up) */
+	cover_key_pins: cover-key-pins {
+		pins-key {
+			pinmux = <PINMUX_GPIO11__FUNC_GPIO11>;
 			input-enable;
 			bias-pull-up;
 		};

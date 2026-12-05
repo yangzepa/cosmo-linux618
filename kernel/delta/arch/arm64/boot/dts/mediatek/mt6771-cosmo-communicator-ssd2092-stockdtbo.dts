@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR MIT)
+/*
+ * Planet Computers Cosmo Communicator, SSD2092 panel, for a unit whose
+ * `dtbo` partition still holds Planet's stock overlay.
+ *
+ * Same hardware description as mt6771-cosmo-communicator-ssd2092.dts. The
+ * only addition is /mtk-lk-sink: inert homes for the labels the stock
+ * overlay targets, so LK can apply it and nothing has to be written to
+ * `dtbo`. That keeps Android and Gemian bootable from Planet's boot menu
+ * and, with the image in a multiboot slot such as DEBIAN_KDE, needs no
+ * bootloader unlock (a locked LK authenticates `dtbo`).
+ * See bin/lk-stock-dtbo.py.
+ */
+
+#include "mt6771-cosmo-communicator-ssd2092.dts"
+#include "mt6771-cosmo-lk-stock-dtbo.dtsi"

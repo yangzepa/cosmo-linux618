@@ -1339,10 +1339,80 @@ static const struct power_supply_desc mt6370_chg_psy_desc = {
 		     BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN),
 };
 
+/*
+ * OTG boost on/off as stock mt6370_enable_otg() (Gemian 4.4
+ * mt6370_pmu_charger.c): with the hidden registers unlocked, slow the
+ * low-side MOS gate driver (0x133 = 0x7C, "decline VBUS noise") and
+ * write the vendor workaround 0x135 = 0x00 around OPA_MODE; restore
+ * 0x73 / 0x0F when leaving OTG. Without these, turning the boost on
+ * into an attached USB device browns the board out.
+ */
+#define MT6370_REG_HIDDEN_PASCODE1	0x107
+#define MT6370_REG_LG_CONTROL		0x133
+#define MT6370_REG_CHG_HIDDEN_CTRL6	0x135
+
+static const u8 mt6370_hidden_pascode[] = { 0x96, 0x69, 0xC3, 0x3C };
+
+static int mt6370_chg_otg_switch(struct regulator_dev *rdev, bool en)
+{
+	struct mt6370_priv *priv = rdev_get_drvdata(rdev);
+	struct regmap *map = priv->regmap;
+	unsigned int val;
+	int ret, ret2;
+
+	ret = regmap_bulk_write(map, MT6370_REG_HIDDEN_PASCODE1,
+				mt6370_hidden_pascode,
+				ARRAY_SIZE(mt6370_hidden_pascode));
+	if (ret)
+		return ret;
+
+	ret = regmap_write(map, MT6370_REG_LG_CONTROL, en ? 0x7C : 0x73);
+	if (ret)
+		goto lock;
+
+	ret = regmap_update_bits(map, MT6370_REG_CHG_CTRL1,
+				 MT6370_OPA_MODE_MASK,
+				 en ? MT6370_OPA_MODE_MASK : 0);
+	if (ret)
+		goto lock;
+
+	msleep(20);
+
+	if (en) {
+		ret = regmap_read(map, MT6370_REG_CHG_CTRL1, &val);
+		if (!ret && !(val & MT6370_OPA_MODE_MASK))
+			ret = -EIO;
+		if (ret) {
+			dev_err(priv->dev, "OTG boost did not turn on: %d\n",
+				ret);
+			regmap_update_bits(map, MT6370_REG_CHG_CTRL1,
+					   MT6370_OPA_MODE_MASK, 0);
+			regmap_write(map, MT6370_REG_LG_CONTROL, 0x73);
+			goto lock;
+		}
+	}
+
+	ret = regmap_write(map, MT6370_REG_CHG_HIDDEN_CTRL6, en ? 0x00 : 0x0F);
+
+lock:
+	ret2 = regmap_write(map, MT6370_REG_HIDDEN_PASCODE1, 0x00);
+	return ret ?: ret2;
+}
+
+static int mt6370_chg_otg_enable(struct regulator_dev *rdev)
+{
+	return mt6370_chg_otg_switch(rdev, true);
+}
+
+static int mt6370_chg_otg_disable(struct regulator_dev *rdev)
+{
+	return mt6370_chg_otg_switch(rdev, false);
+}
+
 static const struct regulator_ops mt6370_chg_otg_ops = {
 	.list_voltage = regulator_list_voltage_linear,
-	.enable = regulator_enable_regmap,
-	.disable = regulator_disable_regmap,
+	.enable = mt6370_chg_otg_enable,
+	.disable = mt6370_chg_otg_disable,
 	.is_enabled = regulator_is_enabled_regmap,
 	.set_voltage_sel = regulator_set_voltage_sel_regmap,
 	.get_voltage_sel = regulator_get_voltage_sel_regmap,

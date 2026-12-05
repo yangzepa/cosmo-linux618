@@ -65,7 +65,7 @@ yet confirmed.
 
 | | Block | Part / location | Mainline | Notes | Phase |
 |---|---|---|---|---|---|
-| ✅ | GPU | Mali-G72 MP3 | yes (panfrost) | Mesa from trixie, GLES 3.1; stock segment-4 OPP table 300-900 MHz from efuse (G2, G3); Plasma Wayland runs on it; performance pass (benchmarks, Mesa, devfreq, thermal) open | P4, **high** |
+| ✅ | GPU | Mali-G72 MP3 | yes (panfrost) | Mesa 26.1.6 from trixie-backports + gemini-debian panfrost patches (+astro5, 2026-12-01), GLES 3.1; stock segment-4 OPP table 300-900 MHz from efuse (G2, G3); Plasma Wayland runs on it; performance pass (benchmarks, Mesa, devfreq, thermal) open | P4, **high** |
 | ⬜ | HDMI out | SiI9022 `@39` + EDID `@50` (i2c3) | yes (`sii902x` bridge) | needs a display output path to feed it | low |
 | ⬜ | Video decode/encode | vdec/venc | yes (mt8183) | | later |
 | ✅ | Front camera | GC5035 `@37` (i2c4) -> CSI1 -> seninf -> CAMSV (`1a050000`) | **port** + new | libcamera simple pipeline + software ISP (patched libcamera, `userspace/libcamera/`), PipeWire; 720p30 from the 2x2 binned mode; P1/ISP unusable (stock ATF DEVAPC blocks the SCP); colour matrix pending calibrated AWB; `docs/camera.md` | P6 |

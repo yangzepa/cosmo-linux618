@@ -49,7 +49,18 @@ file -L "$BUSYBOX" | grep -q "aarch64.*statically linked" \
 # the fixed driver (kernel/delta) and the stock long-press setting (mode 1,
 # time 1 = stock 0x1225 bits 13:8, one-key reset); otherwise disabled
 # with no long-press property.
-DTB="$OUT/mt6771-cosmo-communicator.dtb"
+# The DTB checked here must be the one appended to Image.gz-dtb:
+# bin/build-kernel.sh records its name, and the bytes are compared.
+DTBNAME="$(cat "$OUT/Image.gz-dtb.dtbname" 2>/dev/null || echo mt6771-cosmo-communicator)"
+if [[ -n "${COSMO_DTB:-}" && "$COSMO_DTB" != "$DTBNAME" ]]; then
+	echo "REFUSING: COSMO_DTB=$COSMO_DTB but out/Image.gz-dtb carries $DTBNAME" >&2
+	exit 1
+fi
+DTB="$OUT/$DTBNAME.dtb"
+if ! cmp -s "$DTB" <(tail -c +"$(( $(stat -c %s "$OUT/Image.gz") + 1 ))" "$OUT/Image.gz-dtb"); then
+	echo "REFUSING: $DTB is not the DTB appended to out/Image.gz-dtb" >&2
+	exit 1
+fi
 DTC="$ROOT/build/obj/scripts/dtc/dtc"
 DTS_TEXT="$("$DTC" -q -I dtb -O dts "$DTB")"
 KEYS_NODE="$(awk '/compatible = "mediatek,mt6358-keys"/{f=1} f{print} f&&/^\t*};$/&&++n==3{exit}' <<<"$DTS_TEXT")"

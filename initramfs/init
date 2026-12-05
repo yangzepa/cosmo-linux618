@@ -42,16 +42,39 @@ fi
 # next one tries again. cosmo.noroot on the cmdline also stays here.
 part() { # GPT name -> /dev/mmcblk0pN
 	for b in /sys/class/block/mmcblk0p*; do
-		grep -qx "PARTNAME=$1" "$b/uevent" 2>/dev/null && { echo "/dev/${b##*/}"; return; }
+		grep -qxF "PARTNAME=$1" "$b/uevent" 2>/dev/null && { echo "/dev/${b##*/}"; return; }
 	done
 }
 FLAG_SEEK=16384 # 512-byte sectors = 8 MiB into cache (boot log uses 0-4 MiB)
+# cosmo.scratch=<GPT name> moves the two raw writes (boot log, tripwire flag)
+# off `cache`, for a unit that keeps Android bootable: Android mounts
+# `cache` as ext4 and the log overwrites its superblock. Only the unused
+# multiboot slot is accepted as an alternative.
+SCRATCH=cache
+for arg in $(cat /proc/cmdline); do
+	case "$arg" in
+	cosmo.scratch=cache|cosmo.scratch=EMPTY_NORMAL_BOOT_4) SCRATCH=${arg#cosmo.scratch=} ;;
+	cosmo.scratch=*) SCRATCH= ;; # unknown name: write nowhere
+	esac
+done
 flag_get() { dd if="$1" bs=512 skip=$FLAG_SEEK count=1 2>/dev/null | head -c 9; }
 flag_set() { printf '%s' "$2" | dd of="$1" bs=512 seek=$FLAG_SEEK count=1 conv=sync,notrunc 2>/dev/null; sync; }
 try_root() {
 	grep -qw cosmo.noroot /proc/cmdline && { say "cosmo.noroot: staying in the initramfs"; return; }
-	ROOTDEV=$(part userdata); CACHEDEV=$(part cache)
-	[ -n "$ROOTDEV" ] && [ -n "$CACHEDEV" ] || { say "userdata/cache not found: staying here"; return; }
+	# cosmo.root=<GPT name> picks another partition for the root system,
+	# e.g. cosmo.root=linux on a unit partitioned by Planet's installer
+	# with a small userdata and a large linux partition.
+	# Only these two: the mount below is read-write, and other ext4
+	# partitions (nvdata, protect1, persist...) hold this unit's own data.
+	ROOTPART=userdata
+	for arg in $(cat /proc/cmdline); do
+		case "$arg" in
+		cosmo.root=userdata|cosmo.root=linux) ROOTPART=${arg#cosmo.root=} ;;
+		cosmo.root=*) say "cosmo.root: only userdata or linux; staying here"; return ;;
+		esac
+	done
+	ROOTDEV=$(part "$ROOTPART"); CACHEDEV=; [ -n "$SCRATCH" ] && CACHEDEV=$(part "$SCRATCH")
+	[ -n "$ROOTDEV" ] && [ -n "$CACHEDEV" ] || { say "$ROOTPART/${SCRATCH:-scratch} not found: staying here"; return; }
 	if [ "$(flag_get "$CACHEDEV")" = "COSMO-TRY" ]; then
 		say "last root boot never reported in: RESCUE initramfs (next boot tries again)"
 		flag_set "$CACHEDEV" "COSMO-RSC"
@@ -144,8 +167,9 @@ printf '\033[2J\033[H' > /dev/tty0 2>/dev/null
 # from Dragon instead of photographing the
 # screen. Written only if the partition name checks out.
 log_to_emmc() {
+	[ -n "$SCRATCH" ] || { say "cosmo.scratch not accepted - no log written"; return; }
 	for b in /sys/class/block/mmcblk0p*; do
-		grep -qx 'PARTNAME=cache' $b/uevent 2>/dev/null || continue
+		grep -qxF "PARTNAME=$SCRATCH" $b/uevent 2>/dev/null || continue
 		{
 			echo "COSMO-LOG $1 uptime $(cut -d' ' -f1 /proc/uptime)"
 			echo "--- udc: $(ls /sys/class/udc 2>/dev/null | tr '\n' ' ')"
@@ -155,10 +179,10 @@ log_to_emmc() {
 			echo "COSMO-LOG-END"
 			head -c 4194304 /dev/zero
 		} | head -c 4194304 > /dev/${b##*/} && sync
-		say "boot log ($1) written to ${b##*/} (cache)"
+		say "boot log ($1) written to ${b##*/} ($SCRATCH)"
 		return
 	done
-	say "cache partition not found - no log written"
+	say "$SCRATCH partition not found - no log written"
 }
 log_to_emmc first
 feed

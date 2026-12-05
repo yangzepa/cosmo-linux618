@@ -6,7 +6,16 @@
 # far (emergency mode, a hang), the flag stays COSMO-TRY and the next boot
 # goes to the rescue initramfs.
 set -e
-dev=/dev/disk/by-partlabel/cache
+# cosmo.scratch= on the kernel command line names the partition, as in the
+# initramfs (initramfs/init).
+name=cache
+for arg in $(cat /proc/cmdline); do
+	case "$arg" in
+	cosmo.scratch=cache|cosmo.scratch=EMPTY_NORMAL_BOOT_4) name=${arg#cosmo.scratch=} ;;
+	cosmo.scratch=*) echo "cosmo-boot-ok: cosmo.scratch not accepted" >&2; exit 1 ;;
+	esac
+done
+dev=/dev/disk/by-partlabel/$name
 [ -b "$dev" ] || { echo "cosmo-boot-ok: no $dev" >&2; exit 1; }
 systemctl is-active --quiet multi-user.target \
     || { echo "cosmo-boot-ok: multi-user.target not reached: boot NOT confirmed" >&2; exit 1; }

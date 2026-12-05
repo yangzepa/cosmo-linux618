@@ -5,6 +5,8 @@ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6771-cosmo-communicator.dtb
 # LK refuses to apply the dtbo overlay to a base DTB without /__symbols__
 # (app/mt_boot/fdt_op.c:212 assert, 2026-10-25).
 DTC_FLAGS_mt6771-cosmo-communicator := -@
+dtb-$(CONFIG_ARCH_MEDIATEK) += mt6771-cosmo-communicator-ssd2092.dtb
+DTC_FLAGS_mt6771-cosmo-communicator-ssd2092 := -@
 dtb-$(CONFIG_ARCH_MEDIATEK) += mt6779-evb.dtb
 dtb-$(CONFIG_ARCH_MEDIATEK) += mt6795-evb.dtb
 dtb-$(CONFIG_ARCH_MEDIATEK) += mt6795-sony-xperia-m5.dtb
@@ -118,3 +120,5 @@ DTC_FLAGS_mt7986a-bananapi-bpi-r3-mini := -@
 DTC_FLAGS_mt7988a-bananapi-bpi-r4 := -@
 DTC_FLAGS_mt7988a-bananapi-bpi-r4-2g5 := -@
 DTC_FLAGS_mt8395-radxa-nio-12l := -@
+dtb-$(CONFIG_ARCH_MEDIATEK) += mt6771-cosmo-communicator-ssd2092-stockdtbo.dtb
+DTC_FLAGS_mt6771-cosmo-communicator-ssd2092-stockdtbo := -@

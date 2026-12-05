@@ -17,7 +17,10 @@ source "$ROOT/kernel/BASE"
 SRC="$ROOT/build/src"
 OBJ="$ROOT/build/obj"
 OUT="$ROOT/out"
-DTB=mediatek/mt6771-cosmo-communicator.dtb
+# COSMO_DTB picks the board DTB: mt6771-cosmo-communicator (NT36672 panel,
+# default) or mt6771-cosmo-communicator-ssd2092 (SSD2092 panel).
+COSMO_DTB="${COSMO_DTB:-mt6771-cosmo-communicator}"
+DTB="mediatek/$COSMO_DTB.dtb"
 # Native gcc on an arm64 host (hydra); cross gcc elsewhere. Override with
 # CROSS_COMPILE=... if needed.
 if [[ "$(uname -m)" == aarch64 ]]; then
@@ -94,6 +97,8 @@ fi
 cp "$OBJ/arch/arm64/boot/Image.gz" "$OUT/"
 cp "$OBJ/arch/arm64/boot/dts/$DTB" "$OUT/"
 cat "$OUT/Image.gz" "$OUT/$(basename "$DTB")" > "$OUT/Image.gz-dtb"
+# Which DTB is appended: bin/build-boot-img.sh checks that one (rule 5).
+echo "$COSMO_DTB" > "$OUT/Image.gz-dtb.dtbname"
 # Modules for the root filesystem (gemini-debian DEVICE=cosmo picks them up
 # from out/modroot/lib/modules/<release>).
 rm -rf "$OUT/modroot"

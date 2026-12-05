@@ -65,13 +65,15 @@ On Arch Linux, mtkclient is in the AUR as
 
 ## 2. Check your screen
 
-Only the **NT36672** screen is supported. <ins>On a unit with the
-**SSD2092** screen, Debian is meant to refuse to start the screen and
-switch the Cosmo off.</ins>
+The release images support the **NT36672** screen. The **SSD2092**
+screen works too, thanks to [yangzepa](https://github.com/yangzepa), who
+brought it up and tested it on their own unit, but it needs a kernel
+built for it: follow [ssd2092.md](ssd2092.md) instead of flashing the
+release image.
 
-> **This safety check has never been tested on an SSD2092 unit**: we do
-> not have one. Do not rely on it. Check your screen below, and do not
-> install if it is not the NT36672.
+> On an SSD2092 unit the release kernel is meant to refuse the screen and
+> switch the Cosmo off. **This has never been tested**: do not rely on it.
+> Check your screen below before installing.
 
 The Cosmo's bootloader reads an ID from the screen at every start and
 writes it into its own log, on the `expdb` partition. Reading it changes
@@ -85,7 +87,7 @@ grep -a -o -E 'NT36672 id = 0x[0-9a-f]*, id1=0x[0-9a-f]*|ssd2092 id = 0x[0-9a-f]
 | It prints | Meaning |
 |---|---|
 | `NT36672 id = 0x80, id1=0x70` | Supported. Carry on. |
-| `ssd2092 id = ` with anything other than `0x00000000` | **Not supported. Stop here.** |
+| `ssd2092 id = ` with anything other than `0x00000000` | SSD2092. **Do not flash the release image**: build for it with [ssd2092.md](ssd2092.md). |
 | nothing, or only IDs of `0x0` | Unknown. **Stop**, and ask on the issue tracker. |
 
 Lines with an ID of `0x0` are failed reads and can show up next to the
