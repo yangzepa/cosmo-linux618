@@ -1,0 +1,377 @@
+#!/usr/bin/env python3
+"""cosmo-nvram-extract: copy the modem's per-unit NVRAM out of the unit's own
+calibration partitions into the directory tree ccci-fsd serves.
+
+  sudo cosmo-nvram-extract --dry-run
+  sudo cosmo-nvram-extract [--dest /var/lib/ccci-fs]
+
+THE RESULT IS PER-UNIT CALIBRATION DATA (IMEI, RF calibration). Never share
+it, never commit it, never put it in an image.
+
+What is read: the partitions nvram, nvdata, nvcfg, protect1, protect2 and
+proinfo, found by name in /dev/disk/by-partlabel/. All six are read in full
+once to print their sha256 sums (so a run can be recorded), and again at the
+end: if a sum changed, something wrote to a partition during the run and the
+script fails. Only nvdata, protect1 and protect2 are copied; they are the
+ones the modem's file service uses:
+
+  nvdata    directories md and md_cmn   to  <dest>/data/nvdata/
+  protect1  directory md                to  <dest>/data/protect_f/
+  protect2  directory md                to  <dest>/data/protect_s/
+
+<dest>/data is what cosmo-lte hands to ccci-fsd (modem/ccci-fsd, drive
+letters Z: X: Y: V:). nvram, nvcfg and proinfo are only checksummed.
+
+Why this cannot write to a partition:
+  - A partition is opened with os.open(path, O_RDONLY) and only read(2)
+    is called on it. There is no other open of a device in this script.
+  - A partition is never mounted. The script refuses to run if one is
+    mounted, so no journal is replayed and no mount-time update happens.
+  - The file system is read from a COPY of the partition image made inside
+    the destination directory (the staging area), by debugfs, which opens
+    a file system read-only unless given -w (not given; -c as well, which
+    also skips loading the bitmaps). The copy is deleted at the end.
+  - ext4 journal: neither the kernel nor debugfs replays it here. If a
+    copy says its journal needs recovery, the script stops (the files may
+    be older than the data on the partition) unless
+    --allow-unreplayed-journal is given.
+
+Why it writes only where you tell it: everything goes below --dest (default
+/var/lib/ccci-fs): a staging directory first, moved into place as one step
+at the end. A non-empty destination is refused unless --force is given; with
+--force an existing <dest>/data is renamed to <dest>/data.replaced-<time>,
+never deleted. Run with --dry-run first: it only prints what it would read
+and where it would write, and opens no device and creates nothing.
+
+Nothing identifying is printed: no file names from inside the copy, no file
+contents, runs of 10 or more digits in tool output are masked. Needs root
+(run it with sudo; it does not call sudo itself) and e2fsprogs (debugfs).
+"""
+import argparse
+import hashlib
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+
+BYLABEL = "/dev/disk/by-partlabel"
+DEFAULT_DEST = "/var/lib/ccci-fs"
+PARTS = ("nvram", "nvdata", "nvcfg", "protect1", "protect2", "proinfo")
+# partition, source directories inside it, directory below <dest>/data/
+COPIES = (
+    ("nvdata", ("md", "md_cmn"), "nvdata"),
+    ("protect1", ("md",), "protect_f"),
+    ("protect2", ("md",), "protect_s"),
+)
+OPTIONAL_DIRS = {("nvdata", "md_cmn")}   # empty on the units seen; ccci-fsd creates it anyway
+CHUNK = 1 << 20
+MAX_PART = 256 << 20                      # the real ones are 64, 32, 64, 8, 8 and 3 MiB
+EXT4_MAGIC_OFF = 1024 + 0x38
+EXT4_INCOMPAT_OFF = 1024 + 0x60
+EXT4_INCOMPAT_RECOVER = 0x4
+
+
+class Fail(Exception):
+    pass
+
+
+def mask(text):
+    return re.sub(r"\d{10,}", lambda m: "<%d digits>" % len(m.group(0)), text)
+
+
+def say(msg=""):
+    print(msg, flush=True)
+
+
+def part_path(partdir, name):
+    return os.path.join(partdir, name)
+
+
+def find_debugfs(given):
+    if given:
+        if not os.access(given, os.X_OK):
+            raise Fail("debugfs not executable: " + given)
+        return given
+    for d in os.environ.get("PATH", "").split(":") + ["/sbin", "/usr/sbin"]:
+        p = os.path.join(d, "debugfs")
+        if os.access(p, os.X_OK):
+            return p
+    raise Fail("debugfs not found (package e2fsprogs)")
+
+
+def mounted_partitions(partdir):
+    """Names of the six partitions that appear in /proc/mounts as a source."""
+    real = {}
+    for p in PARTS:
+        path = part_path(partdir, p)
+        if os.path.exists(path):
+            real[os.path.realpath(path)] = p
+    hits = set()
+    try:
+        with open("/proc/mounts") as f:
+            for line in f:
+                src = line.split(" ", 1)[0]
+                if src in real:
+                    hits.add(real[src])
+                elif src.startswith("/") and os.path.exists(src) and os.path.realpath(src) in real:
+                    hits.add(real[os.path.realpath(src)])
+    except OSError:
+        pass          # no /proc/mounts: not a Linux system; only reachable in tests
+    return sorted(hits)
+
+
+def dest_state(dest):
+    """None if absent, else the list of its entries."""
+    if not os.path.lexists(dest):
+        return None
+    if not os.path.isdir(dest):
+        raise Fail("destination exists and is not a directory: " + dest)
+    return sorted(os.listdir(dest))
+
+
+def read_all(path, out_path=None):
+    """Read a partition (or a fake one in tests) read-only, return (sha256, size).
+    With out_path the bytes are also written to that new file (mode 0600).
+    The only open of the source is O_RDONLY."""
+    h = hashlib.sha256()
+    size = 0
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    out = None
+    try:
+        if out_path:
+            out = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        while True:
+            b = os.read(fd, CHUNK)
+            if not b:
+                break
+            size += len(b)
+            if size > MAX_PART:
+                raise Fail("%s is larger than %d MiB: not a calibration partition" % (path, MAX_PART >> 20))
+            h.update(b)
+            if out is not None:
+                view = memoryview(b)
+                while view:
+                    view = view[os.write(out, view):]
+    finally:
+        os.close(fd)
+        if out is not None:
+            os.close(out)
+    return h.hexdigest(), size
+
+
+def check_ext4(image, allow_unreplayed, name):
+    with open(image, "rb") as f:
+        f.seek(1024)
+        sb = f.read(1024)
+    if len(sb) < 1024 or int.from_bytes(sb[0x38:0x3a], "little") != 0xEF53:
+        raise Fail("%s: not an ext2/3/4 file system (no superblock magic)" % name)
+    incompat = int.from_bytes(sb[0x60:0x64], "little")
+    if incompat & EXT4_INCOMPAT_RECOVER:
+        msg = ("%s: the journal needs recovery (the unit was not shut down cleanly); "
+               "a read-only copy does not replay it, so files may be older than the partition" % name)
+        if not allow_unreplayed:
+            raise Fail(msg + ". Pass --allow-unreplayed-journal to accept that")
+        say("WARNING: " + msg)
+
+
+def debugfs_rdump(debugfs, image, srcs, target, name, tolerate_missing):
+    """debugfs opens the image read-only (no -w). rdump copies the directories
+    into <target>/<basename> with modes and, as root, owners."""
+    for src in srcs:
+        r = subprocess.run([debugfs, "-c", "-R", "rdump /%s %s" % (src, target), image],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        err = mask((r.stderr or "") + (r.stdout or "")).strip()
+        landed = os.path.isdir(os.path.join(target, src))
+        if r.returncode != 0 or not landed:
+            if (name, src) in tolerate_missing and not landed:
+                say("  %s: /%s not present, ccci-fsd creates it" % (name, src))
+                continue
+            raise Fail("%s: debugfs could not read /%s (status %d): %s" % (name, src, r.returncode, err[:300]))
+        # rdump says nothing on success; anything on stderr is worth a line
+        if "rdump" in err.lower() and "error" in err.lower():
+            raise Fail("%s: debugfs reported: %s" % (name, err[:300]))
+
+
+def count_tree(root):
+    files = size = 0
+    for d, _, names in os.walk(root):
+        for n in names:
+            st = os.lstat(os.path.join(d, n))
+            if stat.S_ISREG(st.st_mode):
+                files += 1
+                size += st.st_size
+    return files, size
+
+
+def plan_lines(a, state):
+    L = []
+    L.append("partitions, found by name in %s, read once, only O_RDONLY:" % a.partdir)
+    for p in PARTS:
+        what = "checksum only"
+        for part, srcs, sub in COPIES:
+            if part == p:
+                what = "checksum, image copy into staging, copy %s to %s/data/%s/" % (
+                    " and ".join("/" + s for s in srcs), a.dest, sub)
+        L.append("  %-9s %s  (%s)" % (p, part_path(a.partdir, p), what))
+    L.append("then all six read a second time: the sums must be equal")
+    L.append("staging directory (deleted at the end): %s/.extract-staging" % a.dest)
+    if state is None:
+        L.append("destination %s does not exist: it would be created, mode 0700" % a.dest)
+    elif not state:
+        L.append("destination %s is empty: it would be used, mode set to 0700" % a.dest)
+    elif a.force:
+        L.append("destination %s is not empty: --force given; an existing %s/data would be renamed to "
+                 "data.replaced-<time>, not deleted" % (a.dest, a.dest))
+    else:
+        L.append("destination %s is NOT empty: a real run would refuse (pass --force)" % a.dest)
+    L.append("written only below %s: data/nvdata/md, data/nvdata/md_cmn, data/protect_f/md, data/protect_s/md"
+             % a.dest)
+    return L
+
+
+def run(a):
+    dry = a.dry_run
+    test_dir = os.path.realpath(a.partdir) != os.path.realpath(BYLABEL)
+    if os.geteuid() != 0 and not (dry or test_dir):
+        raise Fail("needs root: run it with sudo (it never calls sudo itself)")
+
+    # partitions present by name
+    missing = [p for p in PARTS if not os.path.exists(part_path(a.partdir, p))]
+    if missing:
+        raise Fail("partition(s) not found in %s: %s" % (a.partdir, ", ".join(missing)))
+    if not test_dir:
+        for p in PARTS:
+            if not dry and not stat.S_ISBLK(os.stat(part_path(a.partdir, p)).st_mode):
+                raise Fail("%s is not a block device" % part_path(a.partdir, p))
+
+    state = dest_state(a.dest)
+    if state and not a.force:
+        raise Fail("destination %s is not empty; nothing was read or written. Pass --force to replace "
+                   "its data directory (the old one is kept as data.replaced-<time>)" % a.dest)
+
+    if dry:
+        say("DRY RUN: no device is opened, nothing is created, no directory is changed")
+        for line in plan_lines(a, state):
+            say(line)
+        if os.geteuid() != 0 and not test_dir:
+            say("a real run needs root (sudo)")
+        say("no identifiers are printed; the copy is per-unit calibration data: never share or commit it")
+        return 0
+
+    debugfs = find_debugfs(a.debugfs)
+    mounted = mounted_partitions(a.partdir)
+    if mounted:
+        raise Fail("calibration partition(s) mounted, refusing: " + ", ".join(mounted))
+
+    # destination: the only place anything is written
+    created = state is None
+    os.makedirs(a.dest, mode=0o700, exist_ok=True)
+    if created or not state:
+        os.chmod(a.dest, 0o700)
+    elif stat.S_IMODE(os.stat(a.dest).st_mode) & 0o077:
+        os.chmod(a.dest, 0o700)
+        say("destination mode set to 0700 (it holds per-unit data)")
+    staging = os.path.join(a.dest, ".extract-staging")
+    if os.path.lexists(staging):
+        raise Fail("%s exists from an earlier run; look at it, then remove it" % staging)
+
+    # space: the three images plus their extracted trees, with margin
+    need = 0
+    for part, _, _ in COPIES:
+        need += os.stat(os.path.realpath(part_path(a.partdir, part))).st_size if test_dir else 0
+    if not test_dir:
+        for part, _, _ in COPIES:
+            fd = os.open(part_path(a.partdir, part), os.O_RDONLY)
+            try:
+                need += os.lseek(fd, 0, os.SEEK_END)
+            finally:
+                os.close(fd)
+    vfs = os.statvfs(a.dest)
+    if vfs.f_bavail * vfs.f_frsize < 2 * need + (16 << 20):
+        raise Fail("not enough free space in %s for the staging copies (%d MiB needed)" % (a.dest, (2 * need >> 20) + 16))
+
+    os.mkdir(staging, 0o700)
+    ok = False
+    try:
+        sums = {}
+        say("reading partitions (read-only):")
+        for p in PARTS:
+            img = None
+            if any(p == c[0] for c in COPIES):
+                img = os.path.join(staging, p + ".img")
+            sums[p], size = read_all(part_path(a.partdir, p), img)
+            say("  %-9s %s  %d bytes" % (p, sums[p], size))
+
+        tree = os.path.join(staging, "data")
+        os.mkdir(tree, 0o755)
+        for part, srcs, sub in COPIES:
+            image = os.path.join(staging, part + ".img")
+            check_ext4(image, a.allow_unreplayed_journal, part)
+            target = os.path.join(tree, sub)
+            os.mkdir(target, 0o755)
+            debugfs_rdump(debugfs, image, srcs, target, part, OPTIONAL_DIRS)
+            os.unlink(image)          # the copy of a partition is sensitive too
+        # the directories ccci-fsd creates itself (mode 0770, umask 007) if absent
+        for sub in ("nvdata/md", "nvdata/md_cmn", "protect_f/md", "protect_s/md"):
+            os.makedirs(os.path.join(tree, sub), mode=0o770, exist_ok=True)
+        if count_tree(os.path.join(tree, "nvdata", "md"))[0] == 0:
+            raise Fail("nvdata/md came out empty: refusing to install it")
+
+        say("checking that no partition changed during the run:")
+        for p in PARTS:
+            again, _ = read_all(part_path(a.partdir, p))
+            if again != sums[p]:
+                raise Fail("PARTITION %s CHANGED during the run (sum differs): do not trust anything here" % p)
+        say("  all six sums identical (REAL PARTITIONS UNCHANGED)")
+
+        final = os.path.join(a.dest, "data")
+        if os.path.lexists(final):
+            old = "%s.replaced-%s" % (final, time.strftime("%Y%m%d-%H%M%S"))
+            os.rename(final, old)
+            say("existing data directory kept as %s" % old)
+        os.rename(tree, final)
+        ok = True
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+        if not ok:
+            say("failed: staging removed; %s/data was not touched" % a.dest)
+
+    say("copy installed in %s/data:" % a.dest)
+    for sub in ("nvdata/md", "nvdata/md_cmn", "protect_f/md", "protect_s/md"):
+        n, b = count_tree(os.path.join(a.dest, "data", sub))
+        say("  %-14s %d files, %d bytes" % (sub, n, b))
+    say("This is per-unit calibration data. Never share it, never commit it.")
+    say("Record the six sums above with the date if you want to prove the partitions were not written.")
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Copy the modem NVRAM of this unit into the tree ccci-fsd serves "
+                                 "(read-only on the partitions). Needs root.")
+    ap.add_argument("--dest", default=DEFAULT_DEST, help="destination directory (default %(default)s)")
+    ap.add_argument("--dry-run", action="store_true", help="only print what would be read and where it would be written")
+    ap.add_argument("--force", action="store_true",
+                    help="allow a non-empty destination; an existing data directory is renamed, not deleted")
+    ap.add_argument("--allow-unreplayed-journal", action="store_true",
+                    help="continue when a partition copy has an ext4 journal that needs recovery")
+    ap.add_argument("--partdir", default=BYLABEL,
+                    help="directory with the partitions by name (default %(default)s; another one is for tests "
+                    "and accepts regular files and does not require root)")
+    ap.add_argument("--debugfs", help="path of debugfs (default: search PATH, /sbin, /usr/sbin)")
+    a = ap.parse_args()
+    a.dest = os.path.abspath(a.dest)
+    try:
+        return run(a)
+    except Fail as e:
+        print("error: " + mask(str(e)), file=sys.stderr)
+        return 1
+    except OSError as e:
+        print("error: " + mask(str(e)), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

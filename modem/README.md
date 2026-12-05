@@ -27,6 +27,7 @@ Other networks are untested. KT delivers calls by CSFB (the modem drops to
 | `rootfs/usr/local/sbin/cosmo-codi` | Cover display link, including incoming calls on the cover (silver key answers). |
 | `rootfs/usr/lib/systemd/system-sleep/` | `cosmo-lte-sleep` (modem across sleep), `cosmo-accel-resume` (the accelerometer needs a rebind after deep sleep). |
 | `rootfs/usr/local/sbin/cosmo-esim`, `rootfs/usr/local/lib/cosmo-lte/aw6302.py` | eSIM chip access through the AW6302 SIM switch (needs `lpac`, not included). |
+| `rootfs/usr/local/sbin/cosmo-nvram-extract` | Read-only extraction of the unit's modem NVRAM into the tree `ccci-fsd` serves (see Calibration data). |
 | `rootfs/usr/local/sbin/cosmo-imei` | Show IMEI1 and IMEI2 (`MASK=1` hides the digits). |
 | `kernel/delta/sound/soc/mediatek/` | Modem speech path in the sound card: `Modem Out`/`Modem In`, `Earpiece` and `Secondary Mic` endpoints in `mt6771-cosmo.c`; PCM2 rate field fix in `mt8183-dai-pcm.c`; no DMA pointer for hostless front ends in `mtk-afe-platform-driver.c`. |
 
@@ -63,10 +64,32 @@ refuses to run without), and the modem itself.
 - **Calibration data.** The modem reads its NVRAM through `ccci-fsd`, which
   serves a copy in `/var/lib/ccci-fs/data`. That copy is unique to each unit
   (IMEI, RF calibration). It comes from the unit's own `nvdata`, `protect1`
-  and `protect2` partitions, read-only; the extraction is not scripted yet.
-  Never share it, never commit it. `cosmo-lte` refuses to run while any
+  and `protect2` partitions, read-only. Never share it, never commit it,
+  never put it in an image. `cosmo-lte` refuses to run while any
   calibration partition is mounted and checks their checksums before and
   after.
+- **Extracting the copy** (once per unit, as root, with e2fsprogs installed):
+
+  ```
+  sudo cosmo-nvram-extract --dry-run     # prints what it would read and write
+  sudo cosmo-nvram-extract               # writes /var/lib/ccci-fs/data
+  ```
+
+  `rootfs/usr/local/sbin/cosmo-nvram-extract` finds `nvram`, `nvdata`,
+  `nvcfg`, `protect1`, `protect2` and `proinfo` by name in
+  `/dev/disk/by-partlabel/`, opens them read-only, prints their sha256 sums
+  and reads them again at the end to prove they did not change. It copies
+  `nvdata` (directories `md` and `md_cmn`, to `data/nvdata/`), `protect1`
+  (`md`, to `data/protect_f/`) and `protect2` (`md`, to `data/protect_s/`)
+  through a staging copy of each partition image read with `debugfs`; no
+  partition is mounted and no journal is replayed (it stops if a journal
+  needs recovery, `--allow-unreplayed-journal` overrides). The other three
+  partitions are only checksummed. It writes only below `--dest`, refuses a
+  non-empty destination without `--force` (and then renames an old `data`
+  directory instead of deleting it), and prints no identifiers. Before
+  this script the copy was made by hand from cold partition backups
+  (debugfs, then `tar --numeric-owner` into a `chmod 700` directory); the
+  exact commands were not recorded. Not yet run against a real unit.
 - **AT setup the modem needs** (sent by `cosmo-lte` and the plugin):
   `AT+EIAAPN` with the radio off; `AT+CSMS=0` (otherwise the SMSC holds
   messages waiting for `+CNMA`); `AT+ECPI=4294967295` (otherwise incoming

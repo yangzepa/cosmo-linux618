@@ -4981,3 +4981,33 @@ battery cost of keeping the modem up, VoLTE.
     quoted at length. The section numbers the code cites exist in the
     notes. The line numbers inside REVIEW3.md refer to the 5722-line draft,
     not the current `cosmo-md1.c`.
+
+## 2026-12-05: modem node for the default board, NVRAM extraction script
+
+Prepared for what the upstream maintainer asked for before the modem driver
+could be taken in. Local commits on branch modem-upstream-prep (from
+modem-calls, origin/main merged in so the SSD2092 variants and the COSMO_DTB
+build selection exist); not pushed, PR untouched, no device touched, no image
+built or flashed.
+
+- Device tree: `mt6771-cosmo-md1-draft.dtsi` (node disabled by default) and
+  three "-md1" board DTBs that include and enable it: the default NT36672
+  board, SSD2092, and SSD2092 with the stock dtbo. The DTBs that ship are
+  unchanged. Read against `md1_probe()`: every reg-name, interrupt-name,
+  reset-name, syscon phandle and the vmodem supply the driver asks for is in
+  the node; the clock names are not read by the driver (bulk get). Stale
+  comments fixed (CLDMA registers and interrupt are used now). The node is
+  value for value what the DTB the SSD2092 unit boots with the modem
+  (boot-stockdtbo-md1-adc.img, 2026-11-30) contains, decoded from that DTB;
+  no register range overlaps another node there. The AUXADC is enabled in
+  the variants because cosmo-lte reads it for the modem's raw ADC values;
+  the driver itself does not touch it. Not done: no DTB compiled (no dtc
+  here, pinned 6.18.58 tree not present); NT36672 variant not booted, in
+  particular whether LK provides /chosen ccci,modem_info_v2 and the mblock
+  ccci carve-outs on that board with the no-op dtbo.
+- Script: `rootfs/usr/local/sbin/cosmo-nvram-extract` (see modem/README.md).
+  Tested only locally with fake partition files and a stub debugfs: dry run,
+  missing partition, non-root refusal, non-empty destination refusal,
+  --force keeps the old data, ext4 journal flag refusal, missing md,
+  partitions byte-identical after. Real debugfs rdump (modes and owners it
+  restores), real block devices and a real unit were not exercised.
