@@ -32,11 +32,31 @@ Other networks are untested. KT delivers calls by CSFB (the modem drops to
 
 ## Device tree
 
-The driver needs an MD1 node (registers, interrupts, reserved memory, the
-AUXADC). It is still a draft and lives only in a TEST ONLY board DTB on the
-`lte-md1` branch (`mt6771-cosmo-md1-draft.dtsi`,
-`mt6771-cosmo-communicator-ssd2092-stockdtbo-md1.dts`), which builds on the
-SSD2092 board DTB (pull request 3). It is not part of this change.
+The driver needs an MD1 node (registers, interrupts, clocks, resets, the
+MT6358 `vmodem` supply) and, for `cosmo-lte`, the SoC AUXADC. The node is
+`kernel/delta/arch/arm64/boot/dts/mediatek/mt6771-cosmo-md1-draft.dtsi`,
+disabled by default. It is only included by separate "-md1" board DTBs,
+so the DTBs that ship in the images are unchanged:
+
+| DTB | Board | Tested with the modem |
+|---|---|---|
+| `mt6771-cosmo-communicator-md1` | NT36672 (default) | no |
+| `mt6771-cosmo-communicator-ssd2092-md1` | SSD2092 | no |
+| `mt6771-cosmo-communicator-ssd2092-stockdtbo-md1` | SSD2092, stock `dtbo` left alone | yes, the unit in daily use (same node, built from the `lte-md1` branch) |
+
+Build one with `COSMO_DTB=mt6771-cosmo-communicator-md1 bin/build-kernel.sh`;
+`bin/build-boot-img.sh` then checks that DTB like any other (power-key and
+long-press rules included).
+
+Read, not booted, for the NT36672 board: every label, clock, reset and
+supply the node uses comes from `mt8183.dtsi`, `mt6358.dtsi` or the shared
+board DTS, which the SSD2092 files include unchanged (they differ only in
+the panel, the touch chip and its reset pin), and no register range of the
+node overlaps another node. Not checked without an NT36672 unit: that LK
+fills in `/chosen` `ccci,modem_info_v2` and the `mblock-*-ccci` reserved
+memory on that unit with the default no-op `dtbo` as it does on the SSD2092
+unit with the stock one (the driver finds the share memory through them and
+refuses to run without), and the modem itself.
 
 ## Things that matter
 

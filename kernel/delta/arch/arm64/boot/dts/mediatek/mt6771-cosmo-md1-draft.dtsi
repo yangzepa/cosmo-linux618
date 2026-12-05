@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * MD1 (modem) node for the out-of-tree driver modem/cosmo-md1/cosmo-md1.c
+ * (MT6771 MD1 power-on and CCCI transport). Experimental: nothing in the
+ * kernel images uses it and the node stays status = "disabled" here.
+ *
+ * Not included by any board DTS. The "-md1" board DTS variants include it
+ * after the board DTS they extend (it needs the labels and bindings
+ * headers that mt8183.dtsi and mt6358.dtsi bring: infracfg, scpsys,
+ * topckgen, apmixedsys, mt6358_vmodem_reg, the GIC and clock constants)
+ * and set status = "okay". It is the same node for the NT36672 and the
+ * SSD2092 boards: it describes SoC blocks and the MT6358 supply only,
+ * nothing that differs with the panel. Not an upstream binding: the
+ * compatible is deliberately project-local.
+ *
+ * Values from the vendor 4.4 tree:
+ *   arch/arm64/boot/dts/mediatek/mt6771.dts:1281-1309  mdcldma@10014000
+ *   eccci/mt6771/modem_reg_base.h:26,36,40-43,120-122   MD-side bases
+ * Interrupt order differs from the vendor node (vendor: cldma, ccif0,
+ * ccif1, wdt by index, md_sys1_platform.c:150-153); here they are named.
+ *
+ * Interrupts use three cells: the root interrupt-parent of mt8183.dtsi is
+ * sysirq (#interrupt-cells = <3>), which also handles IRQ_TYPE_LEVEL_LOW,
+ * as the existing consys@18070000 node in the board DTS does.
+ *
+ * The node does NOT reserve memory: LK adds mblock-*-ccci to
+ * /reserved-memory itself and the board DTS must not duplicate them (board
+ * DTS header comment). The driver finds the share memory through
+ * /chosen "ccci,modem_info_v2", which LK also fills in; it refuses a share
+ * memory range that the kernel counts as System RAM.
+ *
+ * The property names below are exactly what md1_probe() in cosmo-md1.c
+ * reads: reg-names (all nine), interrupt-names (ccif0, ccif1, wdt, and
+ * cldma, which is optional), reset-names (ccif, cldma-ao, cldma-pd), the
+ * four mediatek,* syscon phandles and vmodem-supply. The driver takes all
+ * clocks of the node with devm_clk_bulk_get_all() and never looks at
+ * clock-names; the names are documentation.
+ */
+
+/ {
+	md1: modem@10014000 {
+		compatible = "cosmo,mt6771-md1-draft";
+		reg = <0 0x10014000 0 0x1000>,	/* AP_CLDMA_AO (mt6771.dts:1283), net path */
+		      <0 0x1021b000 0 0x1000>,	/* AP_CLDMA_PDN (mt6771.dts:1284), net path */
+		      <0 0x10209000 0 0x1000>,	/* AP_CCIF0 (mt6771.dts:1285) */
+		      <0 0x1020a000 0 0x1000>,	/* MD_CCIF0 (mt6771.dts:1286) */
+		      <0 0x1020e300 0 0x8>,	/* MD1_CFG_BOOT_STATS0/1 (modem_reg_base.h:120-122) */
+		      <0 0x20000000 0 0x1000>,	/* MD_BOOT_VECTOR_EN at +0x24 (modem_reg_base.h:26) */
+		      <0 0x200f0000 0 0x1000>,	/* MD RGU, WDT at +0x100 (modem_reg_base.h:34-36) */
+		      <0 0x20140000 0 0x1000>,	/* MDTOP_PLLMIXED (modem_reg_base.h:40-41) */
+		      <0 0x20150000 0 0x1000>;	/* MDTOP_CLKSW (modem_reg_base.h:42-43) */
+		reg-names = "cldma-ao", "cldma-pdn", "ap-ccif", "md-ccif", "md-boot-stats",
+			    "md-cfg", "md-rgu", "md-pll", "md-clksw";
+
+		interrupts = <GIC_SPI 151 IRQ_TYPE_LEVEL_LOW>,	/* mt6771.dts:1288 CCIF0 */
+			     <GIC_SPI 152 IRQ_TYPE_LEVEL_LOW>,	/* mt6771.dts:1289 CCIF1 */
+			     <GIC_SPI 173 IRQ_TYPE_LEVEL_HIGH>,	/* mt6771.dts:1287 CLDMA, requested disabled, optional */
+			     <GIC_SPI 283 IRQ_TYPE_EDGE_FALLING>;	/* mt6771.dts:1290 MD WDT */
+		interrupt-names = "ccif0", "ccif1", "cldma", "wdt";
+
+		/*
+		 * mt6771.dts:1294-1300 (infracfg_ao gates). The first vendor
+		 * clock, SCP_SYS_MD1 (the MTCMOS), has no mainline provider:
+		 * the driver runs that sequence itself.
+		 * IDs: include/dt-bindings/clock/mt8183-clk.h:221,222,229,232,238,276,277
+		 * gates: drivers/clk/mediatek/clk-mt8183.c:720,721,728,731,740,773,774
+		 * (read in the 6.4 tree; the numbers below also read back the
+		 * same in a DTB built against v6.18.58, see the note at the end)
+		 */
+		clocks = <&infracfg CLK_INFRA_CLDMA_BCLK>,	/* 54, INFRA2 bit 3 */
+			 <&infracfg CLK_INFRA_CCIF_AP>,		/* 45, INFRA1 bit 23 */
+			 <&infracfg CLK_INFRA_CCIF_MD>,		/* 48, INFRA1 bit 26 */
+			 <&infracfg CLK_INFRA_CCIF1_AP>,	/* 37, INFRA1 bit 12 */
+			 <&infracfg CLK_INFRA_CCIF1_MD>,	/* 38, INFRA1 bit 13 */
+			 <&infracfg CLK_INFRA_CCIF2_AP>,	/* 92, INFRA3 bit 16 */
+			 <&infracfg CLK_INFRA_CCIF2_MD>;	/* 93, INFRA3 bit 17 */
+		clock-names = "cldma-bclk", "ccif-ap", "ccif-md", "ccif1-ap", "ccif1-md",
+			      "ccif2-ap", "ccif2-md";
+
+		/*
+		 * infracfg reset controller (clk-mt8183.c infra_rst_ofs, MTK_RST_SET_CLR):
+		 * assert writes BIT(n) to the bank SET register, deassert to SET+4.
+		 *   104 = bank 3 (0x150/0x154) bit 8  == ccci_platform.c:141,150-158
+		 *    70 = bank 2 (0x140/0x144) bit 6  == cldma_reg.h:22-24
+		 *    98 = bank 3 (0x150/0x154) bit 2  == cldma_reg.h:19-21
+		 */
+		resets = <&infracfg MT8183_INFRACFG_AO_AP_MD_CCIF_SW_RST>,
+			 <&infracfg MT8183_INFRACFG_AO_CLDMA_AO_SW_RST>,
+			 <&infracfg MT8183_INFRACFG_AO_CLDMA_SW_RST>;
+		reset-names = "ccif", "cldma-ao", "cldma-pd";
+
+		mediatek,scpsys = <&scpsys>;		/* SPM 0x10006000 */
+		mediatek,infracfg = <&infracfg>;	/* INFRACFG_AO 0x10001000 */
+		mediatek,topckgen = <&topckgen>;	/* 0x10000000 */
+		mediatek,apmixedsys = <&apmixedsys>;	/* 0x1000c000 */
+
+		/* enabled only, never set (driver never calls regulator_set_voltage) */
+		vmodem-supply = <&mt6358_vmodem_reg>;
+
+		status = "disabled";
+	};
+};
+
+/*
+ * Header IDs. The clock and reset constants above were first read in the
+ * 6.4 tree (src-linux-mt6771-affenull). The
+ * DTB built from lte-md1 against v6.18.58 on 2026-11-30 (the one the SSD2092
+ * unit boots) holds the cells 54, 45, 48, 37, 38, 92, 93 for the seven
+ * clocks and 104, 70, 98 for the three resets, so the 6.18.58 headers
+ * resolve the macros to the same numbers. Not re-checked against a 6.18
+ * header file in this tree: the pinned source is not present locally, and
+ * the DTBs were not compiled again for this change.
+ */

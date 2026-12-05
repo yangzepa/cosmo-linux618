@@ -18,7 +18,9 @@ SRC="$ROOT/build/src"
 OBJ="$ROOT/build/obj"
 OUT="$ROOT/out"
 # COSMO_DTB picks the board DTB: mt6771-cosmo-communicator (NT36672 panel,
-# default) or mt6771-cosmo-communicator-ssd2092 (SSD2092 panel).
+# default) or mt6771-cosmo-communicator-ssd2092 (SSD2092 panel). A "-md1"
+# suffix (and mt6771-cosmo-communicator-ssd2092-stockdtbo-md1) is the same
+# board with the experimental modem node enabled (modem/README.md).
 COSMO_DTB="${COSMO_DTB:-mt6771-cosmo-communicator}"
 DTB="mediatek/$COSMO_DTB.dtb"
 # Native gcc on an arm64 host (hydra); cross gcc elsewhere. Override with

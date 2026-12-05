@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR MIT)
+/*
+ * Planet Computers Cosmo Communicator, NT36672 panel (the default board), with the modem node.
+ *
+ * Experimental, for the out-of-tree modem driver (modem/cosmo-md1,
+ * modem/README.md). Not part of the release images: the DTB without "-md1"
+ * in its name is unchanged and does not have the node. This variant is
+ * mt6771-cosmo-communicator plus:
+ *  - the MD1 node (mt6771-cosmo-md1-draft.dtsi), enabled. Nothing touches
+ *    the modem until the module is loaded and cosmo-lte (or a stage by
+ *    hand) is run.
+ *  - the SoC AUXADC. The modem asks for raw readings of the stock
+ *    "adc_channel" inputs (stock overlay: channel 0 RF temperature, 1 AP
+ *    temperature, 2 adc_fdd_rf_params_dynamic_custom_ch); cosmo-lte reads
+ *    them from the IIO device of this node and passes them to the driver
+ *    as adc_raw. mt8183-kukui enables the same node next to the thermal
+ *    controller.
+ */
+#include "mt6771-cosmo-communicator.dts"
+#include "mt6771-cosmo-md1-draft.dtsi"
+
+&md1 {
+	status = "okay";
+};
+
+&auxadc {
+	status = "okay";
+};
