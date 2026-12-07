@@ -8,7 +8,9 @@
  * EXPERIMENTAL, out of tree. In daily use on one unit since 2026-12-01 with
  * KT (Korea): LTE data, SMS and MMS through ModemManager, circuit-switched
  * calls with the audio daemon, and the modem kept running across system
- * sleep (resume_noirq restores the CLDMA registers deep sleep drops). The
+ * sleep (resume_noirq restores the CLDMA registers deep sleep drops). Since
+ * 2026-12-07 also the IMS ports and the IMS net device (ims0) that the
+ * vendor's IMS daemons need for VoLTE; see modem/docs/VOLTE.md. The
  * stages are driven by rootfs/usr/local/sbin/cosmo-lte; see modem/README.md.
  * Written from the MediaTek 4.4 vendor sources (references below), with
  * itsvic-dev's mt6739-ccci.c as prior art ("PA").
@@ -276,6 +278,27 @@
 #define MD1_Q_RPC		1		/* PCFG:137-140 */
 #define MD1_Q_FS		4		/* PCFG:46 DATA_FSD_Q, PCFG:105 */
 #define MD1_Q_AT		5		/* PCFG:47 DATA_AT_CMD_Q, PCFG:103 */
+
+/*
+ * IMS ports of the stock table (PCFG:113-120, 141-144, 151-152; channel
+ * numbers CORE:251-258, 300-301, 368-373): plain character ports, CCCI
+ * header added and removed by the driver (no PORT_F_USER_HEADER). They
+ * carry the messages between the modem's IMC and the vendor's IMS daemons.
+ */
+static const struct md1_xport_cfg {
+	const char *name;
+	u16 rx_ch, tx_ch;
+	u8 q;
+} md1_xport_cfg[] = {
+	{ "ccci_imsv",    53,  52, 6 },	/* IMSV_DL, IMSV_UL */
+	{ "ccci_imsc",    55,  54, 6 },	/* IMSC_DL, IMSC_UL */
+	{ "ccci_imsa",    57,  56, 6 },	/* IMSA_DL, IMSA_UL */
+	{ "ccci_imsdc",   59,  58, 6 },	/* IMSDC_DL, IMSDC_UL */
+	{ "ccci_imsem",  102, 101, 6 },	/* IMSEM_DL, IMSEM_UL */
+	{ "ccci_imsm",   169, 170, 1 },	/* IMSM_RX, IMSM_TX */
+	{ "ccci_ss_xcap", 173, 174, 1 },	/* XCAP_RX, XCAP_TX */
+};
+#define MD1_XPORT_N		ARRAY_SIZE(md1_xport_cfg)
 
 /* control and system messages, data[1] (COMH:270-330) */
 #define MD_EX			0x4		/* COMH:274 */
@@ -577,6 +600,8 @@ static const struct {
 #define CCMNI0_ACK_TXQ		1		/* PCFG:39 DATA_TX_ACK_Q, PCFG:54 (0xF0 | 1) */
 #define LHIF_HWQ_AP_UL_Q0	2		/* PRPCH:93 */
 #define LHIF_HWQ_AP_UL_Q1	3		/* PRPCH:94 */
+#define MD1_IMS_TXQ		3		/* PRPC:525-530: an IMS mapping sends on cldma3 */
+#define MD1_IMS_NONE		0xff
 
 /* ------------------------------------------------------------------ */
 
@@ -610,6 +635,10 @@ static bool at_wwan;
 module_param(at_wwan, bool, 0644);
 MODULE_PARM_DESC(at_wwan, "Stage \"at\" makes a WWAN AT port (/dev/wwan0at0, for ModemManager) instead of /dev/cosmo_md1_at");
 
+static bool allow_ims;
+module_param(allow_ims, bool, 0644);
+MODULE_PARM_DESC(allow_ims, "Create the IMS ports (ccci_imsv/imsc/imsa/imsdc/imsem/imsm, ccci_ss_xcap) at 1c and let stage \"ims\" register their devices (0600)");
+
 static bool allow_aud;
 module_param(allow_aud, bool, 0644);
 MODULE_PARM_DESC(allow_aud, "Create the ccci_aud port at 1c (ch 4 queued from then on) and let stage \"aud\" register /dev/ccci_aud (0600)");
@@ -636,6 +665,9 @@ MODULE_PARM_DESC(cldma_dma_bits, "CLDMA DMA mask width, 32..36 (vendor 36, SYS1:
 
 static unsigned int net_log_pkts = 16;
 module_param(net_log_pkts, uint, 0644);
+static bool ims_net;
+module_param(ims_net, bool, 0444);
+MODULE_PARM_DESC(ims_net, "Stage \"net\" also registers ims0, the net device of a PDN the modem maps to the IMS queue");
 MODULE_PARM_DESC(net_log_pkts, "Log the first N CLDMA packets in each direction after CLDMA start");
 
 /* one raw 12-bit AUXADC code per channel, -1 = not provided (REVIEW3.md section 5) */
@@ -751,6 +783,7 @@ struct cosmo_md1 {
 	unsigned long tx_count;
 	struct md1_cport *fs_port, *at_port;	/* under rx_lock; changed with lock held */
 	struct md1_cport *aud_port;	/* same rules; NULL unless allow_aud at 1c */
+	struct md1_cport *xport[7];	/* IMS ports (md1_xport_cfg); NULL unless allow_ims at 1c */
 	struct list_head rpc_backlog;	/* requests seen before 1d */
 	unsigned int rpc_backlog_n, rpc_count, rpc_answered;
 	u8 rx_pkt[MD1_RX_MAX];		/* rx work only */
@@ -777,6 +810,8 @@ struct cosmo_md1 {
 	bool net_tx_ok;			/* ccmni0 may hand packets to CLDMA */
 	u8 ccmni0_txq, ccmni0_ackq;	/* PCFG:54, changed by RPC 0x400d (PRPC:509-534) */
 	u8 net_if;			/* modem ccmni index served by ccmni0, see md1_net_remap */
+	struct net_device __rcu *ims_ndev;	/* ims0, only with ims_net=1 */
+	u8 ims_if;			/* modem ccmni index served by ims0, MD1_IMS_NONE = none yet */
 };
 
 /* ------------------------------------------------------------------ */
@@ -1340,6 +1375,8 @@ static bool md1_ring_copy(void *dst, const u8 *buf, u32 pos, u32 n, u32 len)
 
 static const char *md1_ch_note(struct cosmo_md1 *md, u16 ch, u32 data1, u32 reserved)
 {
+	int i;
+
 	if (ch == CCCI_CONTROL_RX) {
 		if (data1 == MD_INIT_START_BOOT && reserved != MD_INIT_CHK_ID)
 			return "control: HS2 (MD ready)";
@@ -1359,6 +1396,9 @@ static const char *md1_ch_note(struct cosmo_md1 *md, u16 ch, u32 data1, u32 rese
 		return "system message";
 	if (ch == CCCI_STATUS_RX)
 		return "status message";
+	for (i = 0; i < MD1_XPORT_N; i++)
+		if (md->xport[i] && md1_xport_cfg[i].rx_ch == ch)
+			return "IMS: queued for its port";
 	return "no port in this draft: dropped";
 }
 
@@ -1746,12 +1786,17 @@ static void md1_cport_ask_more(struct md1_cport *c)
 
 static struct md1_cport *md1_cport_of(struct cosmo_md1 *md, u16 ch)
 {
+	int i;
+
 	if (ch == CCCI_FS_RX)
 		return md->fs_port;
 	if (ch == CCCI_UART2_RX)
 		return md->at_port;
 	if (ch == CCCI_PCM_RX)
 		return md->aud_port;
+	for (i = 0; i < MD1_XPORT_N; i++)
+		if (md->xport[i] && md1_xport_cfg[i].rx_ch == ch)
+			return md->xport[i];
 	return NULL;
 }
 
@@ -3033,7 +3078,10 @@ static void md1_dispatch(struct cosmo_md1 *md, int q, const u8 *pkt, u32 len)
 			md1_cport_push(md, md->aud_port, pkt, len);
 		break;
 	default:
-		break;	/* already logged with "no port in this draft" */
+		/* IMS ports: kept while closed like ccci_aud; no port: logged as dropped */
+		if (md1_cport_of(md, ch))
+			md1_cport_push(md, md1_cport_of(md, ch), pkt, len);
+		break;
 	}
 }
 
@@ -3835,13 +3883,14 @@ static int md1_cl_send(struct cosmo_md1 *md, int qno, struct sk_buff *skb, u8 ne
 
 /* --- RX (MD to AP) --- */
 
-static void md1_net_rx(struct cosmo_md1 *md, struct sk_buff *skb);
+static void md1_net_rx(struct cosmo_md1 *md, struct sk_buff *skb, bool ims);
 
 /* one received buffer: lhif_header (COMH:85-92) + IP packet (PNET:383-437) */
 static void md1_cl_deliver(struct cosmo_md1 *md, struct md1_cldma *cl, struct sk_buff *skb,
 			   u32 len)
 {
 	u8 netif;
+	bool ims;
 
 	if (len < LHIF_HDR_LEN || len > CL_RX_BUF) {	/* added bound on the hardware length */
 		cl->rx_drop_len++;
@@ -3860,7 +3909,8 @@ static void md1_cl_deliver(struct cosmo_md1 *md, struct md1_cldma *cl, struct sk
 	}
 	/* proxy_dispatch_recv_skb (PROX:905-921): netif -> ccmni channel -> port;
 	 * one net device here: ccmni0 serves the modem ccmni index md->net_if */
-	if (netif != READ_ONCE(md->net_if)) {
+	ims = netif == READ_ONCE(md->ims_if);	/* v12: the IMS index wins, see md1_net_remap */
+	if (netif != READ_ONCE(md->net_if) && !ims) {
 		cl->rx_drop_netif++;
 		dev_warn_ratelimited(md->dev, "CLDMA rx: netif %u is not the one ccmni0 serves (%u): dropped\n",
 				     netif, READ_ONCE(md->net_if));
@@ -3875,7 +3925,7 @@ static void md1_cl_deliver(struct cosmo_md1 *md, struct md1_cldma *cl, struct sk
 	}
 	cl->rx_pkts++;
 	cl->rx_bytes += skb->len;
-	md1_net_rx(md, skb);
+	md1_net_rx(md, skb, ims);
 }
 
 /*
@@ -4073,6 +4123,7 @@ static irqreturn_t md1_cl_isr(int irq, void *data)
 
 struct md1_net_priv {
 	struct cosmo_md1 *md;
+	bool ims;		/* ims0: sends on MD1_IMS_TXQ with the index md->ims_if */
 };
 
 /* is_ack_skb (CCMNI:94-131) without the MD tag part, with bounded reads */
@@ -4173,8 +4224,17 @@ static netdev_tx_t md1_net_xmit(struct sk_buff *skb, struct net_device *dev)
 		goto drop;
 	if (skb_linearize(skb))				/* one TBD per packet (REVIEW3.md) */
 		goto drop;
-	hwq = is_ack ? READ_ONCE(md->ccmni0_ackq) : READ_ONCE(md->ccmni0_txq);	/* PROX:476-487 */
-	net_if = READ_ONCE(md->net_if);
+	if (p->ims) {
+		/* PRPC:525-530: data and ACK of an IMS mapping both go to cldma3 */
+		net_if = READ_ONCE(md->ims_if);
+		if (net_if >= MD1_CCMNI_MAX || !md1_ccmni_ch[net_if].tx)
+			goto drop;			/* no IMS PDN mapped yet */
+		hwq = MD1_IMS_TXQ;
+		is_ack = false;
+	} else {
+		hwq = is_ack ? READ_ONCE(md->ccmni0_ackq) : READ_ONCE(md->ccmni0_txq);	/* PROX:476-487 */
+		net_if = READ_ONCE(md->net_if);
+	}
 	ret = md1_cl_send(md, hwq, skb, net_if /* ccmni index, PNET:269 */,
 			  is_ack ? md1_ccmni_ch[net_if].dl_ack : md1_ccmni_ch[net_if].tx,
 			  nq);					/* PNET:243, 265 */
@@ -4245,18 +4305,21 @@ static void md1_net_wake(struct cosmo_md1 *md, int hwq)
 				netif_tx_wake_queue(nq);	/* CCMNI:1210-1223 */
 		}
 	}
+	dev = rcu_dereference(md->ims_ndev);
+	if (dev && hwq == MD1_IMS_TXQ && READ_ONCE(md->net_tx_ok))
+		netif_tx_wake_all_queues(dev);
 	rcu_read_unlock();
 }
 
 /* ccmni_rx_callback (CCMNI:1080-1153) for a raw-IP device */
-static void md1_net_rx(struct cosmo_md1 *md, struct sk_buff *skb)
+static void md1_net_rx(struct cosmo_md1 *md, struct sk_buff *skb, bool ims)
 {
 	struct md1_cldma *cl = md->cl;
 	struct net_device *dev;
 	u32 len = skb->len;
 
 	rcu_read_lock();
-	dev = rcu_dereference(md->ndev);
+	dev = ims ? rcu_dereference(md->ims_ndev) : rcu_dereference(md->ndev);
 	if (!dev) {
 		rcu_read_unlock();
 		cl->rx_drop_nodev++;
@@ -4287,12 +4350,35 @@ static void md1_net_remap(struct cosmo_md1 *md, u32 net_if, u32 lhif_q)
 		dev_warn(md->dev, "LHIF mapping for ccmni%u: no channel known for it, ignored\n", net_if);
 		return;
 	}
+	/*
+	 * v12: with ims0 registered an IMS-queue mapping always belongs to it,
+	 * also for the index ccmni0 serves right now. KT attaches on the IMS
+	 * APN, so the IMS PDN takes index 0 before the internet PDN exists
+	 * (2026-12-07): the mapping used to move ccmni0 to the IMS queue and
+	 * ims0 dropped everything. ccmni0 keeps its (now stale) index until
+	 * the mapping of the internet PDN moves it.
+	 */
+	if (lhif_q != LHIF_HWQ_AP_UL_Q0 && rcu_access_pointer(md->ims_ndev)) {
+		WRITE_ONCE(md->ims_if, net_if);
+		dev_info(md->dev, "LHIF mapping for ccmni%u on q%u (IMS queue): ims0 serves index %u, ccmni0 index %u\n",
+			 net_if, lhif_q, net_if, READ_ONCE(md->net_if));
+		md1_net_wake(md, MD1_IMS_TXQ);
+		return;
+	}
+	if (lhif_q == LHIF_HWQ_AP_UL_Q0 && net_if == READ_ONCE(md->ims_if))
+		WRITE_ONCE(md->ims_if, MD1_IMS_NONE);	/* the index went back to a normal PDN */
 	if (net_if != READ_ONCE(md->net_if)) {
 		if (lhif_q != LHIF_HWQ_AP_UL_Q0) {
-			dev_info(md->dev, "LHIF mapping for ccmni%u on q%u (not the normal queue): ccmni0 stays on index %u\n",
-				 net_if, lhif_q, READ_ONCE(md->net_if));
+			WRITE_ONCE(md->ims_if, net_if);
+			dev_info(md->dev, "LHIF mapping for ccmni%u on q%u (not the normal queue): ccmni0 stays on index %u, ims0 %s index %u\n",
+				 net_if, lhif_q, READ_ONCE(md->net_if),
+				 rcu_access_pointer(md->ims_ndev) ? "serves" : "(not registered) would serve",
+				 net_if);
+			md1_net_wake(md, MD1_IMS_TXQ);
 			return;
 		}
+		if (net_if == READ_ONCE(md->ims_if))
+			WRITE_ONCE(md->ims_if, MD1_IMS_NONE);	/* the index went back to a normal PDN */
 		dev_info(md->dev, "ccmni0 now serves modem ccmni index %u (was %u)\n",
 			 net_if, READ_ONCE(md->net_if));
 		WRITE_ONCE(md->net_if, net_if);
@@ -4325,20 +4411,37 @@ static void md1_net_remap(struct cosmo_md1 *md, u32 net_if, u32 lhif_q)
 static void md1_net_teardown(struct cosmo_md1 *md)
 {
 	struct net_device *dev = rcu_dereference_protected(md->ndev, 1);
+	struct net_device *ims = rcu_dereference_protected(md->ims_ndev, 1);
 
 	WRITE_ONCE(md->net_tx_ok, false);
 	/* port table defaults for the next modem run (PCFG:54) */
 	WRITE_ONCE(md->ccmni0_txq, CCMNI0_TXQ);
 	WRITE_ONCE(md->ccmni0_ackq, CCMNI0_ACK_TXQ);
 	WRITE_ONCE(md->net_if, 0);
-	if (!dev)
+	WRITE_ONCE(md->ims_if, MD1_IMS_NONE);
+	if (ims) {
+		netif_carrier_off(ims);
+		RCU_INIT_POINTER(md->ims_ndev, NULL);
+	}
+	if (!dev) {
+		if (ims) {
+			synchronize_rcu();
+			unregister_netdev(ims);
+			free_netdev(ims);
+		}
 		return;
+	}
 	netif_carrier_off(dev);
 	RCU_INIT_POINTER(md->ndev, NULL);
 	synchronize_rcu();
 	unregister_netdev(dev);
 	dev_info(md->dev, "ccmni0 (%s) unregistered\n", dev->name);
 	free_netdev(dev);
+	if (ims) {
+		unregister_netdev(ims);
+		dev_info(md->dev, "%s unregistered\n", ims->name);
+		free_netdev(ims);
+	}
 }
 
 /* ------------------------------------------------------------------ */
@@ -4349,6 +4452,7 @@ static void md1_net_teardown(struct cosmo_md1 *md)
 static int md1_ext_prepare(struct cosmo_md1 *md)
 {
 	struct md1_cport *fs, *at, *aud = NULL;
+	struct md1_cport *xp[MD1_XPORT_N] = { NULL };
 	int i;
 
 	if (md->fs_port || md->at_port || md->aud_port) {
@@ -4370,10 +4474,20 @@ static int md1_ext_prepare(struct cosmo_md1 *md)
 			kref_put(&aud->ref, md1_cport_release);
 		return -ENOMEM;
 	}
+	if (allow_ims) {
+		for (i = 0; i < MD1_XPORT_N; i++) {
+			xp[i] = md1_cport_new(md, md1_xport_cfg[i].name, md1_xport_cfg[i].rx_ch,
+					      md1_xport_cfg[i].tx_ch, md1_xport_cfg[i].q, false);
+			if (!xp[i])
+				dev_warn(md->dev, "no memory for port %s\n", md1_xport_cfg[i].name);
+		}
+	}
 	mutex_lock(&md->rx_lock);
 	md->fs_port = fs;
 	md->at_port = at;
 	md->aud_port = aud;
+	for (i = 0; i < MD1_XPORT_N; i++)
+		md->xport[i] = xp[i];
 	md->rpc_on = false;
 	md->md_ee = false;
 	md->rpc_count = 0;
@@ -4404,8 +4518,10 @@ static int md1_ext_prepare(struct cosmo_md1 *md)
 static void md1_ext_teardown(struct cosmo_md1 *md)
 {
 	struct md1_cport *fs, *at, *aud;
+	struct md1_cport *xp[MD1_XPORT_N];
 	struct md1_pkt *p, *t;
 	LIST_HEAD(rpc);
+	int i;
 
 	mutex_lock(&md->tx_lock);
 	md->tx_ok = false;
@@ -4414,6 +4530,8 @@ static void md1_ext_teardown(struct cosmo_md1 *md)
 	md1_cport_kill(md, md->fs_port);
 	md1_cport_kill(md, md->at_port);
 	md1_cport_kill(md, md->aud_port);
+	for (i = 0; i < MD1_XPORT_N; i++)
+		md1_cport_kill(md, md->xport[i]);
 
 	mutex_lock(&md->rx_lock);
 	fs = md->fs_port;
@@ -4422,6 +4540,10 @@ static void md1_ext_teardown(struct cosmo_md1 *md)
 	md->fs_port = NULL;
 	md->at_port = NULL;
 	md->aud_port = NULL;
+	for (i = 0; i < MD1_XPORT_N; i++) {
+		xp[i] = md->xport[i];
+		md->xport[i] = NULL;
+	}
 	md->rpc_on = false;
 	list_splice_init(&md->rpc_backlog, &rpc);
 	md->rpc_backlog_n = 0;
@@ -4435,6 +4557,9 @@ static void md1_ext_teardown(struct cosmo_md1 *md)
 		kref_put(&at->ref, md1_cport_release);
 	if (aud)
 		kref_put(&aud->ref, md1_cport_release);
+	for (i = 0; i < MD1_XPORT_N; i++)
+		if (xp[i])
+			kref_put(&xp[i]->ref, md1_cport_release);
 }
 
 /* ------------------------------------------------------------------ */
@@ -5290,6 +5415,38 @@ static int md1_stage_aud(struct cosmo_md1 *md)
 	return 0;
 }
 
+/* Stage ims: register the devices of the IMS ports created at 1c (allow_ims=1). */
+static int md1_stage_ims(struct cosmo_md1 *md)
+{
+	int i, ret, done = 0;
+
+	if (!allow_ims) {
+		dev_err(md->dev, "ims: module parameter allow_ims is 0\n");
+		return -EPERM;
+	}
+	if (md->stage < MD1_1D_DONE || !md->hs2_seen || md->md_ee || md->wdt_fired) {
+		dev_err(md->dev, "ims: needs 1d done, HS2 seen, no exception\n");
+		return -EBUSY;
+	}
+	for (i = 0; i < MD1_XPORT_N; i++) {
+		struct md1_cport *c = md->xport[i];
+
+		if (!c || c->registered)
+			continue;
+		c->misc.parent = md->dev;
+		ret = misc_register(&c->misc);
+		if (ret) {
+			dev_err(md->dev, "ims: misc_register of %s failed (%d)\n", md1_xport_cfg[i].name, ret);
+			continue;
+		}
+		c->registered = true;
+		done++;
+		dev_info(md->dev, "ims: /dev/%s (0600), ch %u/%u q%u, %u packet(s) already queued\n",
+			 md1_xport_cfg[i].name, c->rx_ch, c->tx_ch, c->q_no, c->qlen);
+	}
+	return done ? 0 : -ENODEV;
+}
+
 /*
  * Stage net (REVIEW3.md): any time after 1d with HS2 seen (it does not
  * change md->stage, so fs and at stay possible). If 1b did not start CLDMA
@@ -5344,6 +5501,30 @@ static int md1_stage_net(struct cosmo_md1 *md)
 	rcu_assign_pointer(md->ndev, dev);
 	dev_info(md->dev, "net done: %s registered (raw IP, MTU %u, TX q%u / ACK q%u, down). Nothing is sent until it is brought up.\n",
 		 dev->name, dev->mtu, md->ccmni0_txq, md->ccmni0_ackq);
+	if (ims_net) {
+		/* added: a second raw-IP device for the PDN on the IMS queue; a
+		 * failure here leaves ccmni0 as it is */
+		struct net_device *ims = alloc_netdev_mqs(sizeof(*p), "ims%d", NET_NAME_ENUM,
+							  md1_net_setup, CCMNI_NUM_TXQ, 1);
+
+		if (!ims) {
+			dev_warn(md->dev, "net: no memory for ims0\n");
+			return 0;
+		}
+		p = netdev_priv(ims);
+		p->md = md;
+		p->ims = true;
+		SET_NETDEV_DEV(ims, md->dev);
+		netif_carrier_off(ims);
+		ret = register_netdev(ims);
+		if (ret) {
+			dev_warn(md->dev, "net: register_netdev for ims0 failed (%d)\n", ret);
+			free_netdev(ims);
+			return 0;
+		}
+		rcu_assign_pointer(md->ims_ndev, ims);
+		dev_info(md->dev, "net: %s registered (raw IP, TX q%u, down)\n", ims->name, MD1_IMS_TXQ);
+	}
 	return 0;
 }
 
@@ -5712,6 +5893,8 @@ static ssize_t md1_run_write(struct file *file, const char __user *ubuf, size_t 
 		ret = md1_stage_net(md);
 	} else if (sysfs_streq(cmd, "aud")) {
 		ret = md1_stage_aud(md);
+	} else if (sysfs_streq(cmd, "ims")) {
+		ret = md1_stage_ims(md);
 	} else if (sysfs_streq(cmd, "off")) {
 		ret = md1_power_off(md, "requested");
 	} else {
@@ -5918,6 +6101,7 @@ static int md1_probe(struct platform_device *pdev)
 	md->ccmni0_txq = CCMNI0_TXQ;
 	md->ccmni0_ackq = CCMNI0_ACK_TXQ;
 	md->net_if = 0;
+	md->ims_if = MD1_IMS_NONE;
 	md->cl_ao = md1_map(pdev, "cldma-ao");
 	md->cl_pd = md1_map(pdev, "cldma-pdn");
 	md->cl_irq = platform_get_irq_byname_optional(pdev, "cldma");
