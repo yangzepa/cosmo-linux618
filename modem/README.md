@@ -4,6 +4,10 @@ This is an experimental add-on kept in this fork. It is not part of the release
 images and the top-level README does not list it as supported. It was tested
 on one unit with one Korean carrier SIM (KT).
 
+Since 2026-12-07 calls can also go over VoLTE, by running the vendor's IMS
+daemons from the unit's own Android partitions next to the driver. That part
+is newer and rougher than the rest; it is described in `docs/VOLTE.md`.
+
 The Cosmo's modem (MD1, inside the MT6771) runs with an out-of-tree driver and
 a set of user-space services. In daily use on one unit since 2026-12-01 with a
 KT (Korea) SIM: LTE data, SMS and MMS both ways, incoming and outgoing calls
