@@ -5,6 +5,7 @@
 #include <config.h>
 
 #include <string.h>
+#include <stdio.h>
 
 #include "ModemManager.h"
 #include "mm-log-object.h"
@@ -14,6 +15,7 @@
 #include "mm-iface-modem.h"
 #include "mm-iface-modem-3gpp.h"
 #include "mm-iface-modem-messaging.h"
+#include "mm-iface-modem-voice.h"
 #include "mm-broadband-modem-mtk-ccci.h"
 #include "mm-bearer-mtk-ccci.h"
 
@@ -29,6 +31,11 @@ struct _MMBroadbandModemMtkCcciPrivate {
     GRegex *vendor_urc_regex;
     GRegex *eif_regex;
     GRegex *epdn_regex;
+    GRegex *eimspdn_regex;
+    GRegex *eimspdis_regex;
+    GRegex *eaic_regex;
+    GRegex *ecpi_regex;
+    gint ims_ifid;              /* +EIF interface id of the IMS PDN, -1: none */
     gboolean sim_powered;
     MMBearerProperties *initial_eps_settings;   /* last settings written with +EIAAPN */
 };
@@ -616,6 +623,225 @@ modem_3gpp_set_initial_eps_bearer_settings (MMIfaceModem3gpp    *self,
                               task);
 }
 
+/*
+ * IMS (VoLTE). The SIP stack is the vendor's (volte_imsm_93, volte_imcb,
+ * volte_stack, volte_ua in a chroot, started by cosmo-lte); the stock RIL's
+ * part on the AT channel is small and done here:
+ *
+ *   +EIF: <ifid>, ifup, <type>, <address>   for the IMS PDN (it comes with
+ *       the attach, nobody asked for it): configure the net device the
+ *       vendor stack expects (ccmni<ifid % 100>) and confirm with
+ *       +EIF=<ifid>,"ifst","up",<type>
+ *   +EIMSPDN: "notify", <a>, ...            -> +EIMSPDN= "confirm", <a>, 0
+ *   +EIMSPDIS:<tid>,1,<type>,"ccmniN"       -> +EIMSPDIS= <tid>, <type>, 0
+ *   +EAIC: <call>,"<number>",<type>,<mode>,<seq>,...   (incoming call asks
+ *       for approval; without it there is no ringing) -> +EAIC=0,<call>,<seq>
+ *
+ * All of it only while cosmo-lte has set IMS up (flag file).
+ */
+#define IMS_FLAG   "/run/cosmo-ims/enabled"
+#define IMS_HELPER "/usr/local/sbin/cosmo-ims-if"
+
+static gboolean
+ims_enabled (void)
+{
+    return g_file_test (IMS_FLAG, G_FILE_TEST_EXISTS);
+}
+
+static void
+ims_send (MMBroadbandModemMtkCcci *self,
+          gchar                   *command)   /* taken */
+{
+    mm_obj_msg (self, "(mtk-ccci) IMS: sending %s", command);
+    mm_base_modem_at_command (MM_BASE_MODEM (self), command, 10, FALSE, NULL, NULL);
+    g_free (command);
+}
+
+static void
+ims_helper (MMBroadbandModemMtkCcci *self,
+            const gchar             *action,
+            guint                    index,
+            const gchar             *type,
+            const gchar             *address)
+{
+    g_autofree gchar  *idx = g_strdup_printf ("%u", index);
+    const gchar       *argv[] = { IMS_HELPER, action, idx, type, address, NULL };
+    g_autoptr(GError)  error = NULL;
+    gint               status = 0;
+
+    if (!g_spawn_sync (NULL, (gchar **)argv, NULL, G_SPAWN_STDOUT_TO_DEV_NULL, NULL, NULL,
+                       NULL, NULL, &status, &error))
+        mm_obj_warn (self, "(mtk-ccci) IMS: cannot run %s: %s", IMS_HELPER, error->message);
+    else if (status != 0)
+        mm_obj_warn (self, "(mtk-ccci) IMS: %s %s %s failed (%d)", IMS_HELPER, action, idx, status);
+}
+
+/* str: the text after "+EIF:". connecting: a data bearer waits for its own
+ * ifup right now. Returns TRUE when the line was about the IMS PDN. */
+gboolean
+mm_broadband_modem_mtk_ccci_ims_eif (MMBroadbandModemMtkCcci *self,
+                                     const gchar             *str,
+                                     gboolean                 connecting)
+{
+    g_auto(GStrv) fields = NULL;
+    guint         n, i;
+    gint          ifid;
+
+    if (!str || !ims_enabled ())
+        return FALSE;
+    fields = g_strsplit (str, ",", -1);
+    n = g_strv_length (fields);
+    for (i = 0; i < n; i++)
+        g_strstrip (fields[i]);
+    if (n < 2 || !mm_get_int_from_str (fields[0], &ifid))
+        return FALSE;
+
+    if (g_str_equal (fields[1], "ifup")) {
+        if (n < 4 || (connecting && ifid != self->priv->ims_ifid))
+            return FALSE;
+        mm_obj_msg (self, "(mtk-ccci) IMS: PDN interface %d up", ifid);
+        self->priv->ims_ifid = ifid;
+        ims_helper (self, "up", (guint)ifid % 100, fields[2], fields[3]);
+        ims_send (self, g_strdup_printf ("+EIF=%d,\"ifst\",\"up\",%s", ifid, fields[2]));
+        return TRUE;
+    }
+    if (ifid != self->priv->ims_ifid)
+        return FALSE;
+    if (g_str_equal (fields[1], "ifdown")) {
+        mm_obj_msg (self, "(mtk-ccci) IMS: PDN interface %d down", ifid);
+        ims_helper (self, "down", (guint)ifid % 100, "0", "");
+        self->priv->ims_ifid = -1;
+    }
+    return TRUE;
+}
+
+static void
+modem_eif_received (MMPortSerialAt          *port,
+                    GMatchInfo              *match_info,
+                    MMBroadbandModemMtkCcci *self)
+{
+    g_autofree gchar *str = g_match_info_fetch (match_info, 1);
+
+    mm_broadband_modem_mtk_ccci_ims_eif (self, str, FALSE);
+}
+
+/* The +EIF handler slot is shared with the data bearer (same pattern): the
+ * bearer hands it back with this when it stops listening. */
+void
+mm_broadband_modem_mtk_ccci_restore_eif_handler (MMBroadbandModemMtkCcci *self,
+                                                 MMPortSerialAt          *port)
+{
+    mm_port_serial_at_add_unsolicited_msg_handler (port, self->priv->eif_regex,
+                                                   (MMPortSerialAtUnsolicitedMsgFn)modem_eif_received,
+                                                   self, NULL);
+}
+
+static void
+eimspdn_received (MMPortSerialAt          *port,
+                  GMatchInfo              *match_info,
+                  MMBroadbandModemMtkCcci *self)
+{
+    g_autofree gchar *str = g_match_info_fetch (match_info, 1);
+    guint             a;
+
+    /* other +EIMSPDN lines are only swallowed */
+    if (str && sscanf (str, " \"notify\" , %u", &a) == 1 && ims_enabled ())
+        ims_send (self, g_strdup_printf ("+EIMSPDN= \"confirm\", %u, 0", a));
+}
+
+static void
+eimspdis_received (MMPortSerialAt          *port,
+                   GMatchInfo              *match_info,
+                   MMBroadbandModemMtkCcci *self)
+{
+    g_autofree gchar *str = g_match_info_fetch (match_info, 1);
+    guint             tid, one, type;
+
+    if (str && sscanf (str, " %u , %u , %u", &tid, &one, &type) == 3 && one == 1 && ims_enabled ())
+        ims_send (self, g_strdup_printf ("+EIMSPDIS= %u, %u, 0", tid, type));
+}
+
+static void
+eaic_received (MMPortSerialAt          *port,
+               GMatchInfo              *match_info,
+               MMBroadbandModemMtkCcci *self)
+{
+    g_autofree gchar *str = g_match_info_fetch (match_info, 1);
+    g_auto(GStrv)     fields = NULL;
+    guint             call, seq;
+
+    if (!str || !ims_enabled ())
+        return;
+    fields = g_strsplit (str, ",", -1);
+    if (g_strv_length (fields) >= 5 &&
+        mm_get_uint_from_str (g_strstrip (fields[0]), &call) &&
+        mm_get_uint_from_str (g_strstrip (fields[4]), &seq))
+        ims_send (self, g_strdup_printf ("+EAIC=0,%u,%u", call, seq));
+}
+
+/*
+ * +ECPI: <call>,<msg>,<ibt>,<tch>,<dir>,<mode>,"<number>",<type>,...
+ * Call progress. ModemManager learns two things from it that it does not
+ * get otherwise on an IMS call: the caller's number (there is no +CLIP, and
+ * +CLCC answers an error while the call rings), and the end of a call the
+ * other side hung up (no NO CARRIER comes; the call stayed "active" and the
+ * speech path open, 2026-12-07). msg 0 = incoming call set up, 133 =
+ * disconnected. Every other line is only swallowed, as before.
+ */
+static void
+ecpi_received (MMPortSerialAt          *port,
+               GMatchInfo              *match_info,
+               MMBroadbandModemMtkCcci *self)
+{
+    g_autofree gchar *str = g_match_info_fetch (match_info, 1);
+    g_auto(GStrv)     fields = NULL;
+    guint             n, msg, dir;
+
+    if (!str)
+        return;
+    fields = g_strsplit (str, ",", -1);
+    n = g_strv_length (fields);
+    if (n < 2 || !mm_get_uint_from_str (g_strstrip (fields[1]), &msg))
+        return;
+
+    if (msg == 133) {
+        mm_obj_msg (self, "(mtk-ccci) call ended (+ECPI 133)");
+        mm_iface_modem_voice_report_all_calls (MM_IFACE_MODEM_VOICE (self), NULL);
+        return;
+    }
+    /* Outgoing call: +CLCC answers an error during an IMS call, so the
+     * list polling never moves the call out of "dialing" (2026-12-07).
+     * msg 2 = the other side rings, 6 = connected. The report only updates
+     * a call ModemManager already has (matched by number). */
+    if ((msg == 2 || msg == 6) && n >= 7 && mm_get_uint_from_str (g_strstrip (fields[4]), &dir) && dir == 0) {
+        MMCallInfo info = { 0 };
+
+        g_strstrip (fields[6]);
+        mm_strip_quotes (fields[6]);
+        if (!fields[6][0])
+            return;
+        info.index = 0;
+        info.direction = MM_CALL_DIRECTION_OUTGOING;
+        info.state = (msg == 2) ? MM_CALL_STATE_RINGING_OUT : MM_CALL_STATE_ACTIVE;
+        info.number = fields[6];
+        mm_iface_modem_voice_report_call (MM_IFACE_MODEM_VOICE (self), &info);
+        return;
+    }
+    if (msg == 0 && n >= 7 && mm_get_uint_from_str (g_strstrip (fields[4]), &dir) && dir == 1) {
+        MMCallInfo info = { 0 };
+
+        g_strstrip (fields[6]);
+        mm_strip_quotes (fields[6]);
+        if (!fields[6][0])
+            return;
+        info.index = 0;
+        info.direction = MM_CALL_DIRECTION_INCOMING;
+        info.state = MM_CALL_STATE_RINGING_IN;
+        info.number = fields[6];
+        mm_iface_modem_voice_report_call (MM_IFACE_MODEM_VOICE (self), &info);
+    }
+}
+
 static void
 setup_ports (MMBroadbandModem *_self)
 {
@@ -631,8 +857,17 @@ setup_ports (MMBroadbandModem *_self)
     for (i = 0; i < G_N_ELEMENTS (ports); i++) {
         if (!ports[i])
             continue;
+        /* the answering handlers first: the catch-all below would eat their lines */
+        mm_port_serial_at_add_unsolicited_msg_handler (ports[i], self->priv->eimspdn_regex,
+                                                       (MMPortSerialAtUnsolicitedMsgFn)eimspdn_received, self, NULL);
+        mm_port_serial_at_add_unsolicited_msg_handler (ports[i], self->priv->eimspdis_regex,
+                                                       (MMPortSerialAtUnsolicitedMsgFn)eimspdis_received, self, NULL);
+        mm_port_serial_at_add_unsolicited_msg_handler (ports[i], self->priv->eaic_regex,
+                                                       (MMPortSerialAtUnsolicitedMsgFn)eaic_received, self, NULL);
+        mm_port_serial_at_add_unsolicited_msg_handler (ports[i], self->priv->ecpi_regex,
+                                                       (MMPortSerialAtUnsolicitedMsgFn)ecpi_received, self, NULL);
         mm_port_serial_at_add_unsolicited_msg_handler (ports[i], self->priv->vendor_urc_regex, NULL, NULL, NULL);
-        mm_port_serial_at_add_unsolicited_msg_handler (ports[i], self->priv->eif_regex, NULL, NULL, NULL);
+        mm_broadband_modem_mtk_ccci_restore_eif_handler (self, ports[i]);
         mm_port_serial_at_add_unsolicited_msg_handler (ports[i], self->priv->epdn_regex, NULL, NULL, NULL);
     }
 }
@@ -664,7 +899,7 @@ mm_broadband_modem_mtk_ccci_init (MMBroadbandModemMtkCcci *self)
 
     self->priv->vendor_urc_regex = g_regex_new ("\\r\\n\\+(?:EIND|ESIMIND|EUSIM|ECPIN|ETESTSIM|EIRAT|"
                                                 "CEN1|CEN2|CNEMS1|CNEMIU|CIREPI|EDRETRY|EWIFIPDNACT|"
-                                                "EAPNINFO|EIMSPDIS|ECSQ|ECPI|ESPEECH|EVOCD|EAIC|CIREPH|"
+                                                "EAPNINFO|ECSQ|ESPEECH|EVOCD|CIREPH|"
                                                 /* "+CIEV: 5, 1": the space after the comma
                                                  * defeats the generic CIEV regex, so an
                                                  * ATA right after RING got it as its reply
@@ -676,12 +911,27 @@ mm_broadband_modem_mtk_ccci_init (MMBroadbandModemMtkCcci *self)
                                                  * reply and MM dropped the ringing call
                                                  * (2026-12-05). */
                                                 "EIAREG|"
-                                                "CIEV):[^\\r\\n]*\\r\\n",
+                                                /* IMS reports nobody reads; some come as "+NAME=..." */
+                                                "EIMSREGURI|EIMSREGRESP|EIMSGEO|EIREG|EIMSXUI|"
+                                                "ESIPCPI|EWFC|EIRS|EIDRS|ESBPID|ESIMAPP|ESIMECC|EIMS|"
+                                                "EVADSREP|CIREGU|EIMSDEREG|"
+                                                "CIEV)[:=][^\\r\\n]*\\r\\n",
                                                 G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
     self->priv->eif_regex = g_regex_new (MM_MTK_CCCI_EIF_URC_PATTERN,
                                          G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
     self->priv->epdn_regex = g_regex_new (MM_MTK_CCCI_EPDN_URC_PATTERN,
                                           G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
+    self->priv->eimspdn_regex = g_regex_new ("\\r\\n\\+EIMSPDN:([^\\r\\n]*)\\r\\n",
+                                             G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
+    self->priv->eimspdis_regex = g_regex_new ("\\r\\n\\+EIMSPDIS:([^\\r\\n]*)\\r\\n",
+                                              G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
+    self->priv->eaic_regex = g_regex_new ("\\r\\n\\+EAIC:([^\\r\\n]*)\\r\\n",
+                                          G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
+    self->priv->ecpi_regex = g_regex_new ("\\r\\n\\+ECPI[:=]([^\\r\\n]*)\\r\\n",
+                                          G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
+    g_assert (self->priv->ecpi_regex);
+    self->priv->ims_ifid = -1;
+    g_assert (self->priv->eimspdn_regex && self->priv->eimspdis_regex && self->priv->eaic_regex);
     g_assert (self->priv->vendor_urc_regex);
     g_assert (self->priv->eif_regex);
     g_assert (self->priv->epdn_regex);
@@ -695,6 +945,10 @@ finalize (GObject *object)
     g_regex_unref (self->priv->vendor_urc_regex);
     g_regex_unref (self->priv->eif_regex);
     g_regex_unref (self->priv->epdn_regex);
+    g_regex_unref (self->priv->eimspdn_regex);
+    g_regex_unref (self->priv->eimspdis_regex);
+    g_regex_unref (self->priv->eaic_regex);
+    g_regex_unref (self->priv->ecpi_regex);
     g_clear_object (&self->priv->initial_eps_settings);
 
     G_OBJECT_CLASS (mm_broadband_modem_mtk_ccci_parent_class)->finalize (object);

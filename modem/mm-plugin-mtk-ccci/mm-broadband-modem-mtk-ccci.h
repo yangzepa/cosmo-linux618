@@ -6,6 +6,7 @@
 #define MM_BROADBAND_MODEM_MTK_CCCI_H
 
 #include "mm-broadband-modem.h"
+#include "mm-port-serial-at.h"
 
 #define MM_TYPE_BROADBAND_MODEM_MTK_CCCI            (mm_broadband_modem_mtk_ccci_get_type ())
 #define MM_BROADBAND_MODEM_MTK_CCCI(obj)            (G_TYPE_CHECK_INSTANCE_CAST ((obj), MM_TYPE_BROADBAND_MODEM_MTK_CCCI, MMBroadbandModemMtkCcci))
@@ -35,5 +36,11 @@ MMBroadbandModemMtkCcci *mm_broadband_modem_mtk_ccci_new (const gchar  *device,
                                                           const gchar  *plugin,
                                                           guint16       vendor_id,
                                                           guint16       product_id);
+
+gboolean mm_broadband_modem_mtk_ccci_ims_eif (MMBroadbandModemMtkCcci *self,
+                                              const gchar             *str,
+                                              gboolean                 connecting);
+void     mm_broadband_modem_mtk_ccci_restore_eif_handler (MMBroadbandModemMtkCcci *self,
+                                                          MMPortSerialAt          *port);
 
 #endif /* MM_BROADBAND_MODEM_MTK_CCCI_H */

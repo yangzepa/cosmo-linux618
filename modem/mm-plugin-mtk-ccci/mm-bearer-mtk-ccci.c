@@ -12,6 +12,7 @@
 
 #include "mm-base-modem-at.h"
 #include "mm-bearer-mtk-ccci.h"
+#include "mm-broadband-modem-mtk-ccci.h"
 #include "mm-errors-types.h"
 #include "mm-log-object.h"
 #include "mm-modem-helpers.h"
@@ -140,6 +141,32 @@ set_ipv4 (ConnectContext *ctx,
     ctx->ipv4 = g_strdup (address);
 }
 
+/* +EIF lines that are not ours go to the modem object (IMS PDN) */
+static gboolean
+ims_eif (MMBearerMtkCcci *self,
+         const gchar     *str,
+         gboolean         connecting)
+{
+    g_autoptr(MMBaseModem) modem = NULL;
+
+    g_object_get (self, MM_BASE_BEARER_MODEM, &modem, NULL);
+    return (modem && MM_IS_BROADBAND_MODEM_MTK_CCCI (modem) &&
+            mm_broadband_modem_mtk_ccci_ims_eif (MM_BROADBAND_MODEM_MTK_CCCI (modem), str, connecting));
+}
+
+static void
+restore_modem_eif_handler (MMBearerMtkCcci *self,
+                           MMPortSerialAt  *port)
+{
+    g_autoptr(MMBaseModem) modem = NULL;
+
+    g_object_get (self, MM_BASE_BEARER_MODEM, &modem, NULL);
+    if (modem && MM_IS_BROADBAND_MODEM_MTK_CCCI (modem))
+        mm_broadband_modem_mtk_ccci_restore_eif_handler (MM_BROADBAND_MODEM_MTK_CCCI (modem), port);
+    else
+        mm_port_serial_at_add_unsolicited_msg_handler (port, self->priv->eif_regex, NULL, NULL, NULL);
+}
+
 static gboolean
 interface_down_idle (MMBearerMtkCcci *self)
 {
@@ -166,6 +193,10 @@ eif_received (MMPortSerialAt  *port,
 
     fields = split_fields (str);
     if (g_strv_length (fields) < 2 || !mm_get_int_from_str (fields[0], &ifid))
+        return;
+
+    /* our own interface going down is ours; anything else may be the IMS PDN */
+    if (!(self->priv->ifid >= 0 && ifid == self->priv->ifid) && ims_eif (self, str, ctx != NULL))
         return;
 
     if (!ctx) {
@@ -247,11 +278,14 @@ set_urc_handlers (MMBearerMtkCcci *self,
                   MMPortSerialAt  *port,
                   gboolean         enable)
 {
-    mm_port_serial_at_add_unsolicited_msg_handler (port,
-                                                   self->priv->eif_regex,
-                                                   enable ? (MMPortSerialAtUnsolicitedMsgFn)eif_received : NULL,
-                                                   enable ? self : NULL,
-                                                   NULL);
+    if (enable)
+        mm_port_serial_at_add_unsolicited_msg_handler (port,
+                                                       self->priv->eif_regex,
+                                                       (MMPortSerialAtUnsolicitedMsgFn)eif_received,
+                                                       self,
+                                                       NULL);
+    else
+        restore_modem_eif_handler (self, port);
     mm_port_serial_at_add_unsolicited_msg_handler (port,
                                                    self->priv->epdn_regex,
                                                    enable ? (MMPortSerialAtUnsolicitedMsgFn)epdn_received : NULL,
@@ -311,8 +345,8 @@ release_eif_handler (MMBearerMtkCcci *self)
 {
     if (!self->priv->eif_port)
         return;
-    /* back to the modem's default: swallow +EIF */
-    mm_port_serial_at_add_unsolicited_msg_handler (self->priv->eif_port, self->priv->eif_regex, NULL, NULL, NULL);
+    /* back to the modem's default handler */
+    restore_modem_eif_handler (self, self->priv->eif_port);
     g_clear_object (&self->priv->eif_port);
 }
 
