@@ -1,0 +1,28 @@
+#!/bin/sh
+# Net device of the IMS PDN, called by the ModemManager mtk-ccci plugin when
+# the modem reports the interface: cosmo-ims-if up|down <ccmni index> <type> <address>
+# The vendor IMS stack binds to "ccmni<index>", the name the modem tells it.
+# That can be ccmni0, the name of the data device here, so the IMS device
+# (ims0 of the driver) lives in the network namespace of the IMS daemons.
+NS=cosmo-ims
+act=$1; name=ccmni$2; type=$3; addr=$4
+[ -e /run/netns/$NS ] || { echo "cosmo-ims-if: no namespace $NS" >&2; exit 1; }
+[ -e /sys/class/net/ims0 ] && ip link set ims0 netns $NS
+cur=$(ip -n $NS -o link show | sed -n 's/^[0-9]*: \(ims0\|ccmni[0-9]*\)[:@].*/\1/p' | head -1)
+[ -n "$cur" ] || { echo "cosmo-ims-if: no IMS net device" >&2; exit 1; }
+case "$act" in
+up)
+	ip -n $NS link set "$cur" down
+	[ "$cur" = "$name" ] || ip -n $NS link set "$cur" name "$name" || exit 1
+	ip -n $NS addr flush dev "$name"
+	case "$addr" in
+	*:*) ip -n $NS -6 addr add "$addr/64" dev "$name" ;;
+	*)   ip -n $NS addr add "$addr/32" dev "$name" ;;
+	esac || exit 1
+	ip -n $NS link set "$name" mtu 1450 up
+	ip -n $NS route replace default dev "$name" ;;
+down)
+	ip -n $NS link set "$cur" down
+	ip -n $NS addr flush dev "$cur" ;;
+*)	exit 2 ;;
+esac

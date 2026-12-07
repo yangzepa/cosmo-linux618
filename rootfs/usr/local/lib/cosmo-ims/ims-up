@@ -1,0 +1,52 @@
+#!/bin/sh
+# Bring up what the vendor IMS (VoLTE) stack needs, called by cosmo-lte after
+# the modem booted and before the radio goes on:
+#   the IMS ports of the modem driver, a chroot on the Android system and
+#   vendor partitions (read-only), a stand-in for Android's property and log
+#   services, and the four daemons as transient units.
+# ims-up stop: daemons down. The chroot mounts stay until reboot.
+set -e
+L=/usr/local/lib/cosmo-ims; R=/opt/aroot
+UNITS="cosmo-ims-imsm cosmo-ims-imcb cosmo-ims-ua cosmo-ims-stack cosmo-ims-shim"
+stop() { for u in $UNITS; do systemctl stop $u 2>/dev/null || true; systemctl reset-failed $u 2>/dev/null || true; done; }
+if [ "$1" = stop ]; then stop; rm -f /run/cosmo-ims/enabled; exit 0; fi
+
+[ -e /dev/ccci_imsm ] || echo ims > /sys/kernel/debug/cosmo-md1/run
+stop
+if ! mountpoint -q $R; then
+	mkdir -p $R
+	mount -t ext4 -o ro,noload /dev/disk/by-partlabel/system $R
+	mount -t ext4 -o ro,noload /dev/disk/by-partlabel/vendor $R/vendor
+	for d in dev data sys; do mount -t tmpfs -o mode=755 tmpfs $R/$d; done
+	mount -t proc proc $R/proc
+	mkdir -p $R/dev/pts
+	mount -t devpts -o newinstance,ptmxmode=666,mode=620 devpts $R/dev/pts
+	ln -s pts/ptmx $R/dev/ptmx
+	mknod -m 666 $R/dev/null c 1 3; mknod -m 666 $R/dev/zero c 1 5
+	mknod -m 666 $R/dev/random c 1 8; mknod -m 666 $R/dev/urandom c 1 9
+	mkdir -m 777 $R/dev/socket $R/dev/radio
+	mkdir -p $R/sys/kernel/ccci $R/sys/devices/system/cpu
+	echo 6 > $R/sys/kernel/ccci/version
+	echo 0-7 > $R/sys/devices/system/cpu/online
+fi
+# the device numbers change with every modem driver load
+for n in /dev/ccci_ims* /dev/ccci_ss_xcap; do
+	[ -e $n ] || continue
+	rm -f $R$n; cp -a $n $R/dev/; chmod 666 $R$n
+done
+# own network namespace: see cosmo-ims-if
+[ -e /run/netns/cosmo-ims ] || ip netns add cosmo-ims
+ip -n cosmo-ims link set lo up
+V=; [ -e /run/cosmo-ims-verbose ] && V="-E SHIM_VERBOSE=1"   # full daemon logs for one modem life: touch that file
+systemd-run -q $V --unit=cosmo-ims-shim python3 -u $L/android-shim.py $R $L/android-getprop.txt vendor.mtk.md1.status=ready
+sleep 2
+run() { u=$1; shift; systemd-run -q --unit=$u python3 $L/android-run.py $R "$@"; sleep 1; }
+run cosmo-ims-stack vendor.volte_stack /vendor/bin/volte_stack volte_stack:stream
+run cosmo-ims-ua vendor.volte_ua /vendor/bin/volte_ua volte_ua:stream
+run cosmo-ims-imcb vendor.volte_imcb /vendor/bin/volte_imcb volte_imsa1:stream volte_imsa2:stream volte_ut:stream
+run cosmo-ims-imsm vendor.volte_imsm_93 /vendor/bin/volte_imsm_93
+for u in cosmo-ims-stack cosmo-ims-ua cosmo-ims-imcb cosmo-ims-imsm; do
+	systemctl is-active -q $u || { echo "ims-up: $u did not stay up" >&2; stop; exit 1; }
+done
+mkdir -p /run/cosmo-ims; : > /run/cosmo-ims/enabled
+echo "ims-up: daemons running"

@@ -44,6 +44,10 @@ STATE = "/var/lib/cosmo-lte"
 RUN = "/run/cosmo-lte"
 MARK = STATE + "/starting"
 KO = "/usr/local/lib/cosmo-lte/cosmo-md1.ko"
+# a build for the running kernel, if there is one, wins
+_KO_REL = "/usr/local/lib/cosmo-lte/%s/cosmo-md1.ko" % os.uname().release
+if os.path.exists(_KO_REL):
+    KO = _KO_REL
 DBG = "/sys/kernel/debug/cosmo-md1"
 PARAMS = "/sys/module/cosmo_md1/parameters"
 ATDEV = "/dev/cosmo_md1_at"
@@ -61,7 +65,9 @@ APNS = {"45005": "lte.sktelecom.com", "45011": "lte.sktelecom.com",
         "45006": "internet.lguplus.co.kr"}
 cfg = {"APN": "auto", "IPTYPE": "IP", "METRIC": "700",
        "DEFAULT_ROUTE": "yes", "VOICE": "no", "MODULE_ARGS": "crystal_32k=0 cldma_dma_bits=32 trace=0",
-       "REG_TIMEOUT": "180", "CHECK_NV": "yes", "MODE": "daemon"}
+       "REG_TIMEOUT": "180", "CHECK_NV": "yes", "MODE": "daemon", "IMS": "no"}
+IMS_UP = "/usr/local/lib/cosmo-ims/ims-up"   # IMS=yes (with MODE=mm): VoLTE through the vendor IMS stack
+ims_on = False                               # this modem life has the IMS stack running
 stopping = False
 PRIVATE = ("+ESIMIND", "+EUSIM", "+CIMI", "+ICCID", "+CGSN", "+EGMR", "+CNUM")   # never logged
 
@@ -167,6 +173,8 @@ def adc_raw():
 
 
 def modem_off():
+    if os.path.exists(IMS_UP):
+        sh(IMS_UP, "stop", quiet=True)
     sh("ip", "link", "set", "ccmni0", "down", quiet=True)
     if os.path.exists(DBG + "/run"):
         try:
@@ -222,6 +230,37 @@ def modem_trouble():
         return "modem watchdog"
     if sh("systemctl", "is-active", FSUNIT, quiet=True).strip() != "active":
         return "ccci-fsd stopped"
+    return None
+
+
+_at_seen = None     # (rx, tx at that moment, monotonic time) of the last change of the AT port's rx counter
+
+
+def at_stuck():
+    """The modem's AT channel gone silent (MODE=mm).
+
+    Seen with a concatenated SMS on KT (2026-12-07): after AT+CMGS and the
+    PDU the modem answered nothing more, not even its signal reports, and
+    ModemManager waited without end. Nothing can ring meanwhile: the approval
+    of an incoming IMS call goes through the same channel. So: something was
+    written after the last line the modem sent, and nothing has come back
+    for two minutes."""
+    global _at_seen
+    try:
+        text = read(DBG + "/status")
+    except OSError:
+        text = ""
+    m = re.search(r"cosmo_md1_at:.*\brx (\d+) tx (\d+)", text)
+    if not m:
+        _at_seen = None
+        return None
+    rx, tx, now = int(m.group(1)), int(m.group(2)), time.monotonic()
+    if _at_seen is None or rx != _at_seen[0]:
+        _at_seen = (rx, tx, now)
+        return None
+    if tx > _at_seen[1] and now - _at_seen[2] > 120:
+        _at_seen = None
+        return "the AT channel has been silent for 2 minutes after a command"
     return None
 
 
@@ -345,7 +384,21 @@ def sim_plmn(at):
 
 def radio_on(at, radio=True):
     at.cmd("ATE0")
-    at.ok("AT+CFUN=4", 30)                  # SIM on, radio off: the SIM state is unknown before this
+    for n in range(6):                      # SIM on, radio off: the SIM state is unknown before this
+        try:
+            at.ok("AT+CFUN=4", 30)
+            break
+        except Fail:                        # seen right after boot with the IMS daemons up: +CME ERROR: 0
+            if n == 5:
+                raise
+            time.sleep(2)
+    if ims_on:
+        # Operator profile from the SIM (dynamic SBP; KT gets 114 with its IMS
+        # settings). The switch is lost at every modem start and only read
+        # when the SIM is initialised, hence the off and on.
+        at.cmd("AT+EDSBP=1")
+        at.cmd("AT+CFUN=0", 30)
+        at.ok("AT+CFUN=4", 30)
     text = ""
     for _ in range(10):
         at.wait(r"\+ECPIN|\+ESIMS", 2)
@@ -361,6 +414,11 @@ def radio_on(at, radio=True):
         raise NoSim(text.strip())
     if cfg["APN"] in ("", "auto"):
         plmn = sim_plmn(at)
+        for _ in range(10):                 # right after a SIM restart +CIMI is not ready yet
+            if plmn:
+                break
+            time.sleep(1)
+            plmn = sim_plmn(at)
         if plmn not in APNS:
             raise Fail("unknown home network %s: set APN= in %s" % (plmn, CONF))
         cfg["APN"] = APNS[plmn]
@@ -368,8 +426,24 @@ def radio_on(at, radio=True):
     apn = cfg["APN"]
     at.cmd("AT+CEREG=3")
     at.cmd("AT+CGEREP=1")
-    at.ok('AT+EIAAPN="%s",0' % apn)         # initial attach APN: without it the network rejects
-    at.ok('AT+CGDCONT=1,"%s","%s"' % (cfg["IPTYPE"], apn))
+    if ims_on:
+        # as the stock RIL: an APN table with the data and the ims entry,
+        # attach on the network's choice (KT: the IMS APN), VoLTE on. The
+        # data PDN is activated by ModemManager with +EAPNACT afterwards.
+        prop = ("protocol=%s;roaming_protocol=%s;authtype=%s;carrier_enabled=1;max_conns=0;max_conns_time=0;"
+                "wait_time=0;bearer_bitmask=2147352575;inactive_timer=0")
+        at.cmd("AT+EAPNLOCK=1")
+        at.cmd('AT+EAPNSET="%s",1,"%s","%s"' % (apn, apn, apn), quiet=True)
+        at.cmd('AT+EAPNSET="%s",2,"type=default,supl,hipri;%s"' % (apn, prop % (cfg["IPTYPE"], cfg["IPTYPE"], 2)), quiet=True)
+        at.cmd('AT+EAPNSET="ims",1,"",""', quiet=True)
+        at.cmd('AT+EAPNSET="ims",2,"type=ims;%s"' % (prop % ("IPV4V6", "IPV4V6", 0)), quiet=True)
+        at.cmd("AT+EAPNLOCK=0")
+        at.ok('AT+EIAAPN="",0')
+        at.cmd("AT+EIMSVOLTE=1")
+        at.cmd("AT+EIMSCFG=1,0,0,0,1,1")
+    else:
+        at.ok('AT+EIAAPN="%s",0' % apn)     # initial attach APN: without it the network rejects
+        at.ok('AT+CGDCONT=1,"%s","%s"' % (cfg["IPTYPE"], apn))
     # call progress reports: without them this modem keeps incoming calls out
     # of +CLCC and ModemManager ends every ringing call (2026-12-01). The MM
     # plugin sends it too, but without checking the answer.
@@ -511,6 +585,11 @@ def session(first):
         status("booting")
         if cfg["MODE"] == "mm":
             # ModemManager must not grab the new AT port before the attach setup
+            # A plain stop is not enough: NetworkManager brings it back over
+            # D-Bus within seconds, and two readers on one AT port lose lines
+            # (the IMS setup takes about 15 s). Masked until the start below;
+            # the mask lives in /run.
+            sh("systemctl", "mask", "--runtime", "ModemManager", quiet=True)
             sh("systemctl", "stop", "ModemManager", quiet=True)
         modem_boot()
         os.unlink(MARK)
@@ -520,18 +599,39 @@ def session(first):
             # daemon mode does. The stored attach APN was lost once (2026-12-01):
             # LTE attach then failed, the modem fell back to 3G and +EAPNACT
             # answered 5841. Writing it at every modem start keeps that away.
+            global ims_on
+            ims_on = cfg.get("IMS", "no") == "yes" and os.path.exists(IMS_UP)
+            sh(IMS_UP, "stop", quiet=True)
             try:
                 wat = AT(WWAN_AT)
                 try:
                     wat.lines(1.0)
                     radio_on(wat, radio=False)
                     log("attach APN set for ModemManager")
+                    if ims_on:
+                        # The IMS daemons only now: they read the SIM through the
+                        # modem when they start and at every SIM restart, and the
+                        # answers to their requests (+CRSM, +CSIM, +CLCK, also
+                        # ERROR) show up on this port too. They failed the setup
+                        # commands above and made ModemManager take the SIM for
+                        # locked. So: setup first, then the daemons, then wait
+                        # for the port to go quiet, then ModemManager.
+                        r = subprocess.run([IMS_UP], capture_output=True, text=True)
+                        out = (r.stdout + r.stderr).strip().splitlines()
+                        log("IMS stack:", out[-1] if out else r.returncode)
+                        if r.returncode:
+                            ims_on = False
+                            sh(IMS_UP, "stop", quiet=True)
+                        quiet, t_end = 0, time.monotonic() + 40
+                        while quiet < 5 and time.monotonic() < t_end:
+                            quiet = 0 if wat.lines(1.0) else quiet + 1
                 finally:
                     wat.close()
             except NoSim as e:
                 log("no SIM for the attach setup:", e)
             except (Fail, OSError) as e:
                 log("attach setup failed (ModemManager starts anyway):", e)
+            sh("systemctl", "unmask", "--runtime", "ModemManager", quiet=True)
             sh("systemctl", "start", "--no-block", "ModemManager", quiet=True)
             # ModemManager owns the AT port and NetworkManager the connection;
             # this daemon only keeps the modem powered and healthy.
@@ -539,7 +639,7 @@ def session(first):
             last_pdn_check = time.monotonic()
             while not stopping:
                 time.sleep(5)
-                trouble = modem_trouble()
+                trouble = modem_trouble() or at_stuck()
                 if not trouble and time.monotonic() - last_pdn_check >= 60:
                     last_pdn_check = time.monotonic()
                     trouble = pdn_stuck()
