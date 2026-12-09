@@ -569,8 +569,31 @@ def net_down(ifname):
 
 # ---------------------------------------------------------------- daemon
 
+_awake = None
+
+
+def stay_awake(on):
+    """Keep the system from sleeping while the modem starts.
+
+    A restart takes about 90 s. The system went back to sleep in the middle
+    of one more than once and the modem then stayed down until the next wake,
+    an hour or two later (2026-12-08). The lock ends by itself after 4 min."""
+    global _awake
+    if _awake is not None:
+        _awake.terminate()
+        _awake = None
+    if on:
+        try:
+            _awake = subprocess.Popen(["systemd-inhibit", "--what=sleep", "--who=cosmo-lte", "--mode=block",
+                                       "--why=the modem is starting", "sleep", "240"],
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as e:
+            log("no sleep lock:", e)
+
+
 def session(first):
     """One modem life: boot, connect, watch. Returns when a full restart is due."""
+    stay_awake(True)
     before = None
     nv_guard()
     if cfg["CHECK_NV"] == "yes":
@@ -636,6 +659,7 @@ def session(first):
             # ModemManager owns the AT port and NetworkManager the connection;
             # this daemon only keeps the modem powered and healthy.
             status("modem up", mode="ModemManager")
+            stay_awake(False)
             last_pdn_check = time.monotonic()
             while not stopping:
                 time.sleep(5)
@@ -644,6 +668,7 @@ def session(first):
                     last_pdn_check = time.monotonic()
                     trouble = pdn_stuck()
                 if trouble:
+                    stay_awake(True)        # from the decision on, not only from the next start
                     log("restart:", trouble)
                     return
             return
@@ -659,6 +684,7 @@ def session(first):
             ifname, addr, aid, ifid, dns, mtu = bearer_up(at)
             net_up(ifname, addr, dns, mtu)
             status("connected", interface=ifname, address=addr, dns=",".join(dns), mtu=mtu, apn=cfg["APN"])
+            stay_awake(False)
             why = watch(at)
             net_down(ifname)
             ifname = None
