@@ -687,7 +687,7 @@ mm_broadband_modem_mtk_ccci_ims_eif (MMBroadbandModemMtkCcci *self,
     guint         n, i;
     gint          ifid;
 
-    if (!str || !ims_enabled ())
+    if (!str)
         return FALSE;
     fields = g_strsplit (str, ",", -1);
     n = g_strv_length (fields);
@@ -697,7 +697,7 @@ mm_broadband_modem_mtk_ccci_ims_eif (MMBroadbandModemMtkCcci *self,
         return FALSE;
 
     if (g_str_equal (fields[1], "ifup")) {
-        if (n < 4 || (connecting && ifid != self->priv->ims_ifid))
+        if (!ims_enabled () || n < 4 || (connecting && ifid != self->priv->ims_ifid))
             return FALSE;
         mm_obj_msg (self, "(mtk-ccci) IMS: PDN interface %d up", ifid);
         self->priv->ims_ifid = ifid;
@@ -705,8 +705,19 @@ mm_broadband_modem_mtk_ccci_ims_eif (MMBroadbandModemMtkCcci *self,
         ims_send (self, g_strdup_printf ("+EIF=%d,\"ifst\",\"up\",%s", ifid, fields[2]));
         return TRUE;
     }
-    if (ifid != self->priv->ims_ifid)
+    if (ifid != self->priv->ims_ifid) {
+        /* An interface nobody owns going down, e.g. the PDN an earlier
+         * ModemManager left active and the bearer has just deactivated. It
+         * must be confirmed like any other, with the type the modem gave,
+         * or the modem keeps its interface index. */
+        if (g_str_equal (fields[1], "ifdown")) {
+            mm_obj_msg (self, "(mtk-ccci) interface %d down (not ours): confirming", ifid);
+            ims_send (self, g_strdup_printf ("+EIF=%d,\"ifst\",\"down\",%s", ifid,
+                                             (n >= 3 && fields[2][0]) ? fields[2] : "0"));
+            return TRUE;
+        }
         return FALSE;
+    }
     if (g_str_equal (fields[1], "ifdown")) {
         mm_obj_msg (self, "(mtk-ccci) IMS: PDN interface %d down", ifid);
         ims_helper (self, "down", (guint)ifid % 100, "0", "");

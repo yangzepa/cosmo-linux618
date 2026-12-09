@@ -64,6 +64,7 @@ typedef struct {
     gboolean        attached;
     gboolean        activated;
     gboolean        existing;     /* +EAPNACT said the PDN is already active (5841) */
+    gboolean        leftover_tried; /* a PDN left active by an earlier ModemManager was deactivated once */
     gboolean        epdn_asked;
     gint            aid;
     gint            ifid;
@@ -77,6 +78,12 @@ typedef struct {
 } ConnectContext;
 
 struct _MMBearerMtkCcciPrivate {
+    /* Address type the modem gave in "+EIF: <ifid>, ifdown, <type>" (0 seen).
+     * The confirmation must repeat it: with 1 the modem answers CME 65535 and
+     * never frees the interface index, the next PDN takes the next one, and
+     * after about 15 reconnects (one per system sleep) every +EAPNACT fails
+     * with CME 3843 or 4355 until the modem is restarted (2026-12-08). */
+    gint ifdown_type;
     ConnectContext *connect_ctx;
     gint            ifid;
     MMPortSerialAt *eif_port;   /* port with our +EIF handler while connected */
@@ -194,6 +201,12 @@ eif_received (MMPortSerialAt  *port,
     fields = split_fields (str);
     if (g_strv_length (fields) < 2 || !mm_get_int_from_str (fields[0], &ifid))
         return;
+
+    if (g_str_equal (fields[1], "ifdown") && self->priv->ifid >= 0 && ifid == self->priv->ifid) {
+        gint type;
+
+        self->priv->ifdown_type = (g_strv_length (fields) >= 3 && mm_get_int_from_str (fields[2], &type)) ? type : 0;
+    }
 
     /* our own interface going down is ours; anything else may be the IMS PDN */
     if (!(self->priv->ifid >= 0 && ifid == self->priv->ifid) && ims_eif (self, str, ctx != NULL))
@@ -368,6 +381,56 @@ connect_fail (GTask  *task,
     connect_step (task);
 }
 
+static void connect_command (GTask *task, const gchar *command, guint timeout, GAsyncReadyCallback callback);
+
+static gboolean
+leftover_retry_cb (GTask *task)
+{
+    connect_step (task);         /* still at CONNECT_STEP_ACTIVATE */
+    return G_SOURCE_REMOVE;
+}
+
+static void
+leftover_deact_ready (MMBaseModem  *modem,
+                      GAsyncResult *res,
+                      GTask        *task)
+{
+    g_autoptr(GError) error = NULL;
+
+    if (!mm_base_modem_at_command_full_finish (modem, res, &error))
+        mm_obj_warn (g_task_get_source_object (task), "(mtk-ccci) couldn't deactivate the leftover PDN: %s", error->message);
+    /* the modem reports +EIF ifdown for it; the modem object confirms that */
+    g_timeout_add (700, (GSourceFunc) leftover_retry_cb, task);
+}
+
+static void parse_cgcontrdp (ConnectContext *ctx, const gchar *response, gboolean aid_only);
+
+static void
+leftover_lookup_ready (MMBaseModem  *modem,
+                       GAsyncResult *res,
+                       GTask        *task)
+{
+    ConnectContext   *ctx = g_task_get_task_data (task);
+    const gchar      *response;
+    g_autofree gchar *command = NULL;
+    gint              aid;
+
+    response = mm_base_modem_at_command_full_finish (modem, res, NULL);
+    if (response)
+        parse_cgcontrdp (ctx, response, TRUE);
+    aid = ctx->aid;
+    ctx->aid = -1;
+    if (aid < 0) {
+        /* nothing to clean up: try once more as it is */
+        g_timeout_add (700, (GSourceFunc) leftover_retry_cb, task);
+        return;
+    }
+    mm_obj_msg (g_task_get_source_object (task),
+                "(mtk-ccci) PDN %d for APN '%s' was left active: deactivating it first", aid, ctx->apn);
+    command = g_strdup_printf ("+EAPNACT=0,%d", aid);
+    connect_command (task, command, AT_TIMEOUT_SECS, (GAsyncReadyCallback)leftover_deact_ready);
+}
+
 static void
 connect_command_ready (MMBaseModem  *modem,
                        GAsyncResult *res,
@@ -381,6 +444,19 @@ connect_command_ready (MMBaseModem  *modem,
         /* 5841: the PDN for this APN is already active, e.g. left by a
          * ModemManager that was stopped without disconnecting. Adopt it:
          * look up its cid, then ask +EPDN for the interface and address. */
+        /* First choice (2026-12-08): ModemManager drops its modem object at
+         * every system sleep without disconnecting, so after the wake the
+         * old PDN is still there. Adopting it kept its interface out of our
+         * hands, and in some states +EAPNACT answers 5847 instead and every
+         * attempt failed until the modem was restarted. Deactivate the
+         * leftover once and activate again. */
+        if (ctx->step == CONNECT_STEP_ACTIVATE && !ctx->leftover_tried &&
+            (strstr (error->message, "5841") || strstr (error->message, "5847"))) {
+            ctx->leftover_tried = TRUE;
+            g_clear_error (&error);
+            connect_command (task, "+CGCONTRDP", AT_TIMEOUT_SECS, (GAsyncReadyCallback)leftover_lookup_ready);
+            return;
+        }
         if (ctx->step == CONNECT_STEP_ACTIVATE && strstr (error->message, "5841")) {
             mm_obj_msg (g_task_get_source_object (task),
                         "(mtk-ccci) PDN for APN '%s' already active: reusing it", ctx->apn);
@@ -960,7 +1036,8 @@ deactivate_ready (MMBaseModem  *modem,
         return;
     }
 
-    command = g_strdup_printf ("+EIF=%d,\"ifst\",\"down\",1", ctx->ifid);
+    command = g_strdup_printf ("+EIF=%d,\"ifst\",\"down\",%d", ctx->ifid,
+                               MM_BEARER_MTK_CCCI (g_task_get_source_object (task))->priv->ifdown_type);
     mm_base_modem_at_command_full (ctx->modem,
                                    MM_IFACE_PORT_AT (ctx->primary),
                                    command,
@@ -1047,7 +1124,7 @@ report_connection_status (MMBaseBearer             *_self,
                 g_autofree gchar *command = NULL;
 
                 mm_obj_dbg (self, "releasing interface %d", ifid);
-                command = g_strdup_printf ("+EIF=%d,\"ifst\",\"down\",1", ifid);
+                command = g_strdup_printf ("+EIF=%d,\"ifst\",\"down\",%d", ifid, self->priv->ifdown_type);
                 mm_base_modem_at_command_full (modem,
                                                MM_IFACE_PORT_AT (primary),
                                                command,
