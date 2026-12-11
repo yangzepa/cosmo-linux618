@@ -19,6 +19,17 @@ MODE=mm in /etc/cosmo-lte.conf: only boot the modem, with a WWAN AT port
 (/dev/wwan0at0), and leave registration, data and SMS to ModemManager and
 NetworkManager. The daemon then only watches the modem's health.
 
+DATA=daemon (with MODE=mm): the data connection is this daemon's, not
+NetworkManager's. NetworkManager takes every connection it manages down when
+the system goes to sleep and brings it up again at the wake; for this modem,
+which stays up across sleep, that meant new signalling and a new interface at
+every wake, answers arriving just after the next sleep began, and a 30 s
+sleep and wake loop with the lid closed (2026-12-10). So the modem is
+unmanaged in NetworkManager (conf.d/cosmo-lte-unmanaged.conf), the daemon
+asks ModemManager to connect (which also enables the modem: SMS and calls
+need that) and gives ccmni0 the address and route. Nothing touches them at
+sleep.
+
 Start marker: /var/lib/cosmo-lte/starting exists from just before the module
 is loaded until the modem is up. If it is still there at the next start, the
 last start never finished (hang, reset), and the daemon refuses to run until
@@ -65,7 +76,7 @@ APNS = {"45005": "lte.sktelecom.com", "45011": "lte.sktelecom.com",
         "45006": "internet.lguplus.co.kr"}
 cfg = {"APN": "auto", "IPTYPE": "IP", "METRIC": "700",
        "DEFAULT_ROUTE": "yes", "VOICE": "no", "MODULE_ARGS": "crystal_32k=0 cldma_dma_bits=32 trace=0",
-       "REG_TIMEOUT": "180", "CHECK_NV": "yes", "MODE": "daemon", "IMS": "no"}
+       "REG_TIMEOUT": "180", "CHECK_NV": "yes", "MODE": "daemon", "IMS": "no", "DATA": "nm"}
 IMS_UP = "/usr/local/lib/cosmo-ims/ims-up"   # IMS=yes (with MODE=mm): VoLTE through the vendor IMS stack
 ims_on = False                               # this modem life has the IMS stack running
 stopping = False
@@ -281,9 +292,13 @@ def pdn_stuck():
     fails = len(re.findall(r"couldn't connect bearer: .*error: (?:3843|4355)", r.stdout))
     if fails < 5:
         return None
-    up = sh("nmcli", "-t", "-f", "TYPE,STATE", "c", "show", "--active", quiet=True)
-    if re.search(r"^gsm:activated$", up, re.M):
-        return None
+    if cfg["DATA"] == "daemon":
+        if _mm["addr"]:
+            return None
+    else:
+        up = sh("nmcli", "-t", "-f", "TYPE,STATE", "c", "show", "--active", quiet=True)
+        if re.search(r"^gsm:activated$", up, re.M):
+            return None
     calls = sh("mmcli", "-m", "any", "--voice-list-calls", quiet=True)
     if re.search(r"/Call/\d+ .*\((?!terminated)", calls):
         return None
@@ -567,7 +582,119 @@ def net_down(ifname):
     sh("ip", "link", "set", ifname, "down", quiet=True)
 
 
+# ------------------------------------------- data through ModemManager
+
+_mm = {"addr": None, "ifname": None, "next": 0.0, "fails": 0}
+
+
+def mmj(*args):
+    try:
+        r = subprocess.run(["mmcli"] + list(args) + ["-J"], capture_output=True, text=True, timeout=30)
+        return json.loads(r.stdout) if r.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def mm_apn(modem):
+    if cfg["APN"] != "auto":
+        return cfg["APN"]
+    sim = mmj("-i", modem["generic"].get("sim") or "0")
+    code = ((sim or {}).get("sim", {}).get("properties", {}).get("operator-code") or "")
+    return APNS.get(code[:5])
+
+
+def mm_data():
+    """DATA=daemon: keep ModemManager's bearer connected and ccmni0 configured."""
+    m = mmj("-m", "any")
+    if not m:
+        return
+    m = m["modem"]
+    state = m["generic"].get("state")
+    if state == "connected":
+        for path in m["generic"].get("bearers") or []:
+            b = (mmj("-b", path) or {}).get("bearer")
+            if not b or b["status"].get("connected") != "yes":
+                continue
+            ip = b.get("ipv4-config") or {}
+            addr = ip.get("address")
+            if not addr or addr == "--":
+                continue
+            ifname = b["status"].get("interface")
+            if not ifname or ifname == "--":
+                ifname = "ccmni0"
+            try:
+                up = int(read("/sys/class/net/%s/flags" % ifname), 16) & 1
+            except (OSError, ValueError):
+                up = 0
+            have = sh("ip", "-4", "-o", "addr", "show", "dev", ifname, quiet=True)
+            if _mm["addr"] != addr or not up or (" %s/" % addr) not in have:
+                dns = [d for d in ip.get("dns") or [] if d and d != "--"]
+                mtu = ip.get("mtu")
+                mtu = int(mtu) if mtu and mtu.isdigit() else 1428
+                net_up(ifname, addr, dns, mtu)
+                _mm.update(addr=addr, ifname=ifname, fails=0)
+                status("connected", mode="ModemManager", data="daemon", interface=ifname,
+                       address=addr, dns=",".join(dns), mtu=mtu)
+            dns_fill()
+            return
+    if _mm["addr"]:
+        log("data connection gone (modem state %s)" % state)
+        net_down(_mm["ifname"])
+        _mm.update(addr=None, ifname=None)
+    now = time.monotonic()
+    if state not in ("disabled", "registered", "connected") or now < _mm["next"]:
+        return                  # enabling, searching, locked ...: ModemManager is on it
+    apn = mm_apn(m)
+    if not apn:
+        log("no APN known for this SIM: set APN= in", CONF)
+        _mm["next"] = now + 300
+        return
+    log("data: asking ModemManager to connect (modem state %s, APN %s)" % (state, apn))
+    try:
+        r = subprocess.run(["mmcli", "-m", "any", "--timeout=90",
+                            "--simple-connect=apn=%s,ip-type=ipv4" % apn],
+                           capture_output=True, text=True, timeout=120)
+        ok, out = r.returncode == 0, (r.stdout + r.stderr).strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        ok, out = False, str(e)
+    if ok:
+        _mm["next"] = now
+    else:
+        _mm["fails"] += 1
+        _mm["next"] = time.monotonic() + min(300, 10 * 2 ** min(_mm["fails"], 5))
+        log("data: connect failed (%d):" % _mm["fails"], out.splitlines()[-1] if out else "?")
+
+
 # ---------------------------------------------------------------- daemon
+
+EE_DIR = "/var/lib/cosmo-lte/ee"
+
+
+def save_ee(why):
+    """Keep what the modem left in the share memory when it died.
+
+    The driver does not do the exception handshake; its debugfs file ee_smem
+    (driver v13) is the first 64 KiB of the share memory, where the modem
+    writes its exception record. Saved before the modem is powered off, the
+    last eight are kept. The readable strings go to the log."""
+    try:
+        with open(DBG + "/ee_smem", "rb") as f:
+            data = f.read()
+    except OSError:
+        return
+    try:
+        os.makedirs(EE_DIR, mode=0o700, exist_ok=True)
+        name = os.path.join(EE_DIR, time.strftime("ee-%Y%m%d-%H%M%S.bin"))
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        for old in sorted(glob.glob(EE_DIR + "/ee-*.bin"))[:-8]:
+            os.unlink(old)
+        words = [w.decode() for w in re.findall(rb"[\x20-\x7e]{6,}", data)]
+        log("modem record saved to %s (%s); strings: %s" % (name, why, mask(" | ".join(words[:14]))[:600]))
+    except OSError as e:
+        log("could not save the modem record:", e)
+
 
 _awake = None
 
@@ -661,14 +788,21 @@ def session(first):
             status("modem up", mode="ModemManager")
             stay_awake(False)
             last_pdn_check = time.monotonic()
+            _mm.update(addr=None, ifname=None, next=time.monotonic() + 10, fails=0)
             while not stopping:
                 time.sleep(5)
+                if cfg["DATA"] == "daemon":
+                    try:
+                        mm_data()
+                    except (Fail, OSError, KeyError, TypeError) as e:
+                        log("data:", e)
                 trouble = modem_trouble() or at_stuck()
                 if not trouble and time.monotonic() - last_pdn_check >= 60:
                     last_pdn_check = time.monotonic()
                     trouble = pdn_stuck()
                 if trouble:
                     stay_awake(True)        # from the decision on, not only from the next start
+                    save_ee(trouble)
                     log("restart:", trouble)
                     return
             return
@@ -698,6 +832,9 @@ def session(first):
     finally:
         if ifname:
             net_down(ifname)
+        if _mm["addr"]:
+            net_down(_mm["ifname"])
+            _mm.update(addr=None, ifname=None)
         if at:
             if stopping and ifname:
                 bearer_down(at, aid, ifid)
