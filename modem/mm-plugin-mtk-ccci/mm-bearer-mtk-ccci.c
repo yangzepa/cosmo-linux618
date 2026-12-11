@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Copyright (C) 2026 Wiktor Bryk <contact@itsvic.dev> */
-/* Cosmo Communicator (MT6771) changes: Copyright (C) 2026 Zepa Yang */
 
 #include <config.h>
 
 #include <string.h>
+#include <gio/gio.h>
 
 #include <ModemManager.h>
 #define _LIBMM_INSIDE_MM
@@ -65,6 +65,7 @@ typedef struct {
     gboolean        activated;
     gboolean        existing;     /* +EAPNACT said the PDN is already active (5841) */
     gboolean        leftover_tried; /* a PDN left active by an earlier ModemManager was deactivated once */
+    gboolean        kept_for_sleep; /* we left this PDN up ourselves when the system went to sleep */
     gboolean        epdn_asked;
     gint            aid;
     gint            ifid;
@@ -84,6 +85,10 @@ struct _MMBearerMtkCcciPrivate {
      * after about 15 reconnects (one per system sleep) every +EAPNACT fails
      * with CME 3843 or 4355 until the modem is restarted (2026-12-08). */
     gint ifdown_type;
+    /* The last disconnection was only the system going to sleep and the PDN
+     * was left as it is: the next connection takes it over without first
+     * deactivating it. */
+    gboolean        kept_for_sleep;
     ConnectContext *connect_ctx;
     gint            ifid;
     MMPortSerialAt *eif_port;   /* port with our +EIF handler while connected */
@@ -451,6 +456,7 @@ connect_command_ready (MMBaseModem  *modem,
          * attempt failed until the modem was restarted. Deactivate the
          * leftover once and activate again. */
         if (ctx->step == CONNECT_STEP_ACTIVATE && !ctx->leftover_tried &&
+            !(ctx->kept_for_sleep && strstr (error->message, "5841")) &&
             (strstr (error->message, "5841") || strstr (error->message, "5847"))) {
             ctx->leftover_tried = TRUE;
             g_clear_error (&error);
@@ -976,6 +982,10 @@ connect_3gpp (MMBroadbandBearer   *_self,
     ctx->step = CONNECT_STEP_FIRST;
     ctx->aid = -1;
     ctx->ifid = -1;
+    ctx->kept_for_sleep = MM_BEARER_MTK_CCCI (g_task_get_source_object (task))->priv->kept_for_sleep;
+    MM_BEARER_MTK_CCCI (g_task_get_source_object (task))->priv->kept_for_sleep = FALSE;
+    if (ctx->kept_for_sleep)
+        mm_obj_msg (g_task_get_source_object (task), "(mtk-ccci) back from sleep: taking the PDN that was left up");
     g_task_set_task_data (task, ctx, (GDestroyNotify)connect_context_free);
 
     connect_step (task);
@@ -1049,6 +1059,39 @@ deactivate_ready (MMBaseModem  *modem,
                                    task);
 }
 
+/* NetworkManager disconnects every modem when the system is about to sleep.
+ * This modem stays up across sleep (calls and SMS must arrive), and taking
+ * the data PDN down right then makes it wake the AP again within seconds:
+ * with the lid closed that became a 30 s sleep and wake loop that emptied
+ * the battery in one night (2026-12-10). logind says whether a sleep is
+ * being prepared; NetworkManager acts on the same announcement. */
+static gboolean
+system_preparing_for_sleep (void)
+{
+    g_autoptr(GDBusConnection) bus = NULL;
+    g_autoptr(GVariant)        reply = NULL;
+    g_autoptr(GVariant)        value = NULL;
+
+    bus = g_bus_get_sync (G_BUS_TYPE_SYSTEM, NULL, NULL);
+    if (!bus)
+        return FALSE;
+    reply = g_dbus_connection_call_sync (bus,
+                                         "org.freedesktop.login1",
+                                         "/org/freedesktop/login1",
+                                         "org.freedesktop.DBus.Properties",
+                                         "Get",
+                                         g_variant_new ("(ss)", "org.freedesktop.login1.Manager", "PreparingForSleep"),
+                                         G_VARIANT_TYPE ("(v)"),
+                                         G_DBUS_CALL_FLAGS_NO_AUTO_START,
+                                         1000,
+                                         NULL,
+                                         NULL);
+    if (!reply)
+        return FALSE;
+    g_variant_get (reply, "(v)", &value);
+    return g_variant_is_of_type (value, G_VARIANT_TYPE_BOOLEAN) && g_variant_get_boolean (value);
+}
+
 static void
 disconnect_3gpp (MMBroadbandBearer   *_self,
                  MMBroadbandModem    *modem,
@@ -1065,6 +1108,18 @@ disconnect_3gpp (MMBroadbandBearer   *_self,
     g_autofree gchar  *command = NULL;
 
     task = g_task_new (self, NULL, callback, user_data);
+
+    if (system_preparing_for_sleep ()) {
+        mm_obj_msg (self, "(mtk-ccci) system is going to sleep: leaving PDN %u up (interface %d)",
+                    cid, self->priv->ifid);
+        self->priv->kept_for_sleep = TRUE;
+        self->priv->ifid = -1;      /* so that nothing confirms an interface down */
+        release_eif_handler (self);
+        g_task_return_boolean (task, TRUE);
+        g_object_unref (task);
+        return;
+    }
+    self->priv->kept_for_sleep = FALSE;
 
     ctx = g_slice_new0 (DisconnectContext);
     ctx->modem = MM_BASE_MODEM (g_object_ref (modem));
