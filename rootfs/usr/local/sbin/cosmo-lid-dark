@@ -1,0 +1,20 @@
+#!/bin/sh
+# After a wake with the lid still closed: keep the screen off.
+# GNOME lights the built-in panel at every resume, lid or not. In a pocket
+# that meant a lit screen for as long as the system stayed awake, at every
+# wake by the modem (2026-12-11: hot device, 1 A drain). Runs from the sleep
+# hook; asks mutter of each logged-in user to power the display down, three
+# times over three seconds because GNOME's own wake-up comes in between.
+lid() { busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager LidClosed 2>/dev/null | grep -q true; }
+for n in 1 2 3; do
+    sleep 1
+    lid || exit 0
+    for bus in /run/user/*/bus; do
+        [ -S "$bus" ] || continue
+        uid=${bus#/run/user/}; uid=${uid%/bus}
+        runuser -u "$(id -nu "$uid")" -- env DBUS_SESSION_BUS_ADDRESS=unix:path=$bus \
+            busctl --user set-property org.gnome.Mutter.DisplayConfig /org/gnome/Mutter/DisplayConfig \
+            org.gnome.Mutter.DisplayConfig PowerSaveMode i 3 2>/dev/null
+    done
+done
+exit 0

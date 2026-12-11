@@ -26,6 +26,16 @@ then `systemctl daemon-reload` for units.
   running across sleep.
 - `etc/systemd/system/ModemManager.service.d/cosmo-no-suspend-resume.conf`:
   ModemManager must not re-probe the modem after sleep.
+- `DATA=daemon` in `etc/cosmo-lte.conf` with
+  `etc/NetworkManager/conf.d/cosmo-lte-unmanaged.conf`: the data connection
+  is cosmo-lte's (through ModemManager), not NetworkManager's, which would
+  take it down at every sleep. NetworkManager then reports no connectivity
+  while only LTE is up; its mobile data switch does not act on LTE.
+- Sleep with the lid closed: the hook turns Tailscale off before sleep and on
+  after (its relay traffic woke the system at once);
+  `usr/local/sbin/cosmo-lid-dark` keeps the screen off after a wake with the
+  lid closed; `etc/systemd/logind.conf.d/cosmo-holdoff.conf` sleeps again
+  8 s after such a wake.
 - `usr/local/sbin/cosmo-voice`, `etc/systemd/system/cosmo-voice.service`,
   `etc/default/cosmo-voice`: call audio (speech control, routes, earpiece
   end from the accelerometer, sleep inhibitor during calls, control socket

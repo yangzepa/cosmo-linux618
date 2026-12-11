@@ -22,6 +22,44 @@ if [ "$MODE" = keep ]; then
             st=$(grep -E "md exception|wdt|^stage" $S 2>/dev/null | tr '\n' ' ')
             echo "cosmo-lte-sleep $1 (modem kept): $st" > /dev/kmsg ;;
     esac
+    # NetworkManager drops the data connection just before every sleep, and the
+    # modem goes on talking about that for a moment. Sleeping 0.26 s later, as
+    # happened, the modem woke the AP at once; with the lid closed logind then
+    # slept again after 30 s: 610 rounds and an empty battery in one night
+    # (2026-12-10). So wait until the modem has said nothing for one second,
+    # five seconds at most.
+    # Tailscale off across sleep. With the data connection kept up, every
+    # packet for this address wakes the AP, and Tailscale's relay connection
+    # carries whatever the other machines send (an open Conduit window alone
+    # kept a stream going): the AP woke within a second of every sleep
+    # (wake source CLDMA, r12 0x4000000; 2026-12-11). The mark file makes the
+    # wake side turn it on again, and only if this hook turned it off.
+    TS=/run/cosmo-lte/tailscale-down
+    if [ "$1" = pre ] && command -v tailscale >/dev/null; then
+        if [ -e $TS ] || tailscale status >/dev/null 2>&1; then
+            mkdir -p /run/cosmo-lte; : > $TS
+            timeout 5 tailscale down 2>/dev/null
+            echo "cosmo-lte-sleep pre: tailscale down" > /dev/kmsg
+            sleep 1
+        fi
+    fi
+    if [ "$1" = post ] && [ -e $TS ]; then
+        rm -f $TS
+        systemd-run --quiet --collect --unit=cosmo-tailscale-up \
+            sh -c 'for i in 1 2 3 4 5 6; do timeout 20 tailscale up && exit 0; sleep 5; done' 2>/dev/null
+    fi
+    if [ "$1" = post ] && [ -x /usr/local/sbin/cosmo-lid-dark ]; then
+        systemd-run --quiet --collect --unit=cosmo-lid-dark /usr/local/sbin/cosmo-lid-dark 2>/dev/null
+    fi
+    if [ "$1" = pre ]; then
+        rxc() { sed -n 's/.*rx packets \([0-9]*\).*/\1/p' $S 2>/dev/null; }
+        last=$(rxc); quiet=0; i=0
+        while [ $i -lt 25 ] && [ $quiet -lt 5 ]; do
+            sleep 0.2; i=$((i + 1)); now=$(rxc)
+            if [ "$now" = "$last" ]; then quiet=$((quiet + 1)); else quiet=0; last=$now; fi
+        done
+        echo "cosmo-lte-sleep pre: modem quiet after $i x 0.2 s (rx packets $last)" > /dev/kmsg
+    fi
     exit 0
 fi
 
